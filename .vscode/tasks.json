@@ -1,0 +1,73 @@
+{
+  "version": "2.0.0",
+  "inputs": [
+    {
+      "id": "scene",
+      "type": "pickString",
+      "description": "Benchmark scene (profiling only)",
+      "options": [
+        "S1_HeteroCity", "S2_ComplexModels", "S3_TranslucentDepth", "S4_EntityLayers", "S5_BlockEntityMix",
+        "S1_HeteroCity_Heavy", "S2_ComplexModels_Heavy", "S3_TranslucentDepth_Heavy", "S4_EntityLayers_Heavy", "S5_BlockEntityMix_Heavy"
+      ],
+      "default": "S4_EntityLayers"
+    }
+  ],
+  "tasks": [
+    {
+      "label": "Tuff: configure profiler",
+      "type": "process",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/profile_tuff.ps1", "configure"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Tuff: build profiler",
+      "type": "process",
+      "dependsOn": "Tuff: configure profiler",
+      "command": "cmake",
+      "options": {"env": {"VULKAN_SDK": "${workspaceFolder}/tuff-deps/SDK"}},
+      "args": ["--build", "${workspaceFolder}/build-tuff-profile", "--target", "tuff_viewer", "-j", "6"],
+      "problemMatcher": "$gcc",
+      "group": "build"
+    },
+    {
+      "label": "Tuff: profile frame phases in VS Code",
+      "type": "process",
+      "dependsOn": "Tuff: build profiler",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/profile_tuff.ps1", "run", "${input:scene}", "-OpenProfile"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Tuff: WPR CPU + GPU trace (administrator)",
+      "type": "process",
+      "dependsOn": "Tuff: build profiler",
+      "command": "powershell.exe",
+      "args": ["-NoProfile", "-File", "${workspaceFolder}/tools/profile_tuff.ps1", "trace", "${input:scene}"],
+      "problemMatcher": []
+    },
+    {
+      "label": "RaXhine: profile frame phases in VS Code",
+      "type": "process",
+      "command": "python",
+      "options": {"cwd": "${workspaceFolder}"},
+      "args": ["-B", "-m", "tools.profile_viewers", "--viewer", "raxhine", "--scene", "${input:scene}", "--open-profile"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Blockscope: profile benchmark phases in VS Code",
+      "type": "process",
+      "command": "python",
+      "options": {"cwd": "${workspaceFolder}"},
+      "args": ["-B", "-m", "tools.profile_viewers", "--viewer", "blockscope", "--scene", "${input:scene}", "--open-profile"],
+      "problemMatcher": []
+    },
+    {
+      "label": "Tuff: merge v0.1.4 into pentathlon",
+      "type": "process",
+      "command": "python",
+      "args": ["-B", "${workspaceFolder}/merge_bench.py", "${workspaceFolder}/bench_suite/full_rxhn511692f6_3r.json", "${workspaceFolder}/bench_suite/tuff_v014_native_3r.json", "--output", "${workspaceFolder}/bench_suite/full_tuff_v014_native_3r.json"],
+      "problemMatcher": []
+    }
+  ]
+}

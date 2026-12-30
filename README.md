@@ -4,9 +4,33 @@
 
 设计目标：**保持千万级体素 / 万级实体与方块实体的真实高压**，同时针对不同渲染架构（Vulkan Compute DDA、Greedy/Culled Meshing、混合路径）设置均衡的五维压力，避免单一病理用例（如极疏大包围盒、病态 16× 实体重叠）导致某一家白嫖或单方面崩溃。
 
+## Heavy 五项
+
+[五个 `_Heavy.litematic` 文件](bench_suite/)与原版并存。S1 扩为 320×256×320；S2 增加多部件模型，填充率升至 72%；S3 透明层间距从 6 格缩到 4 格；S4 增至 49,152 个实体；S5 包含 24,576 块告示牌和等量箱子/熔炉，并增加双面发光文字。可用 `python generate.py bench_suite --heavy-suite` 重新生成。默认不带 `--heavy` 仍使用原版。
+
+**查看器单轮**：1920×1080，15/15 项通过。[原始记录](assets/heavy_results.json) · [对比图](assets/heavy_comparison.png)。RaXhine 661.29、TuffViewer v0.1.4 536.75、Blockscope **发布版 v0.6.1** 137.98。该榜与下面的生图测试使用不同的 Blockscope 构建和计时边界。另附[原版三轮 Tuff 原生采集与历史 HUD 比较](assets/full_tuff_v014_native_3r.json)，其中仅新增的 Tuff 项为重测。
+
 ## 无窗口 PNG 生图基准
 
 **原版 16×16 方块材质，3840×2160 透明 PNG，每轴 2× 超采（每像素 4 个采样点）。** 两家读取同一份未经修改的 Minecraft Java 1.20.1 客户端 JAR，采用正交投影、偏航 45°、仰角 30°、16 像素边距和相同场景边界。每张图独立启动进程，轮换程序和场景顺序。计时从创建进程前开始，到首次读到 PNG 末尾 `IEND` 为止，不含验图、比较和进程退出。
+
+### Heavy：TuffViewer 与 Blockscope 主分支构建
+
+[原始记录与指纹](assets/heavy_png_results.json) · [Blockscope d86b856](https://github.com/Linvin-1233/Blockscope/commit/d86b85670f3075ce91c213172c90e8f9e56ca771) · [TuffViewer 3f57ed1](https://github.com/Melationin/TuffViewer/commit/3f57ed17ddc9ef08218b9ba21c09d2a8d53027fd)。下表为三轮中位数。Blockscope 使用 `auto`、未启用 Greedy Mesh，实际为 CPU；TuffViewer 使用 RTX 4060 Vulkan，调用 `Renderer::exportPng`，独立管线缓存仅在本套测试内复用。
+
+| Heavy | TuffViewer (ms) | Blockscope (ms) | 轮廓 IoU |
+|---|---:|---:|---:|
+| S1 | 868.58 | 902.50 | 99.983% |
+| S2 | 899.07 | 1,905.52 | 99.946% |
+| S3 | 925.86 | 4,708.46 | 99.839% |
+| S4 | 899.89 | 1,420.43 | 99.020% |
+| S5 | 1,421.88 | 3,058.03 | 99.978% |
+
+30 张均通过校验，无内容诊断。五项的解码 RGBA 均不同，所以只比较各自的端到端耗时，不给等画质总排名。下图取中位耗时样张，裁掉左右透明边距，上排 Blockscope，下排 TuffViewer。
+
+![Heavy 生图样张](assets/heavy_png_samples.png)
+
+### 原版场景历史记录（90a2142 与 9a5d43c）
 
 **30 张全部通过输出校验，但五项都没有逐像素匹配，不评等画质总名次。** 下表为三轮端到端中位数。轮廓重合率是两张中位耗时图中非透明像素的交并比（IoU），只衡量覆盖范围，不衡量颜色、光照、细节或清晰度。差异像素是任一 RGBA 通道不同的位置数。
 
@@ -29,15 +53,16 @@
 
 ### 复现生图测试
 
-按下方快速开始安装 Python 依赖并放置 Blockscope Windows 版。使用仓库内五个投影，生图无需 `StressColors.zip`。按[上游构建说明](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/docs/Build.md)准备 MinGW-w64、CMake、Ninja 与 Vulkan SDK（含 `glslc`、GLM、VMA，设置 `VULKAN_SDK` 环境变量）。在仓库根目录运行：
+按下方快速开始安装 Python 依赖，准备 MinGW-w64、CMake、Ninja 与 Vulkan SDK（含 `glslc`、GLM、VMA，设置 `VULKAN_SDK`）。生图无需 `StressColors.zip`。本次使用 [Windows CI 的 blockscope-msi](https://github.com/Linvin-1233/Blockscope/actions/runs/52797875008)，将其中的程序放到 `blockscope-win-x64/d86b856/blockscope.exe`。此程序仍自报 0.6.1，请核对 SHA-256 为 `9bce98b7de8e278edbc55b077ae00463d3d109c19316adb029fb0e5e6220988a`，并非发布版。`--blockscope-commit` 记录指定的源码版本，不会下载或切换程序。
 
 ```powershell
-git init tuffviewer-src-9a5d43c
-git -C tuffviewer-src-9a5d43c fetch --depth=1 https://github.com/Melationin/TuffViewer.git 9a5d43ca03249b271d0986452ae4b30b2106754d
-git -C tuffviewer-src-9a5d43c switch --detach FETCH_HEAD
-cmake -S tuff_png -B build-tuff -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc
-cmake --build build-tuff --target tuff_png --parallel 5
-python png_bench.py --rounds 3 --client-jar "$env:APPDATA\.minecraft\versions\1.20.1\1.20.1.jar"
+git init tuffviewer-src-3f57ed1
+git -C tuffviewer-src-3f57ed1 fetch --depth=1 https://github.com/Melationin/TuffViewer.git 3f57ed17ddc9ef08218b9ba21c09d2a8d53027fd
+git -C tuffviewer-src-3f57ed1 switch --detach FETCH_HEAD
+cmake -S tuff_png -B build-tuff-v014 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc
+cmake --build build-tuff-v014 --target tuff_png --parallel 5
+Get-FileHash blockscope-win-x64/d86b856/blockscope.exe -Algorithm SHA256
+python png_bench.py --heavy --rounds 3 --client-jar tuff-deps/1.20.1.jar --blockscope-exe blockscope-win-x64/d86b856/blockscope.exe --blockscope-commit d86b85670f3075ce91c213172c90e8f9e56ca771
 ```
 
 已有对应版本的源码时可省略前三行，配置时指定 `-DTUFF_SOURCE=源码目录`。`--client-jar` 指向本地 Minecraft Java 1.20.1 原版客户端文件，仓库不分发 JAR。启动前校验 SHA-256，文件不符或缺失时停止，不回退。运行结果写入 `bench_suite/png/run_*/`，包括原图、S2 副本和 `results.json`。单进程限时 180 秒，验证 PNG 结构、解码、分辨率、透明通道和非空内容。
@@ -91,7 +116,14 @@ python generate.py bench_suite/S5_BlockEntityMix.litematic 128 s5_be_text --heig
 
 ### 3. 运行基准测试
 
-将待测查看器可执行文件放入对应目录（或在 `bench_suite.py` 顶部修改 `RXHN_EXE` / `BS_EXE` / `TUFF_EXE` 路径）。Blockscope 默认使用 **Windows x64 90a2142（PR #55 预发行版）**，将 `blockscope-90a2142-windows-x64.zip` 解压到 `blockscope-win-x64/`，使程序路径为 `blockscope-win-x64/blockscope-90a2142-windows-x64/blockscope.exe`。此构建的 `--version` 仍显示 `0.6.1`；结果的 `exe_sha256` 记录实际程序指纹，本次使用 `f6003787787b0069cc89e52d41c2bcd410454d8475f07a45a881e4d586531c27`。仓库不分发查看器。
+将 RaXhine 放在 `rxhn-win-x64/rxhn.exe`，[Blockscope v0.6.1](https://github.com/Linvin-1233/Blockscope/releases/tag/v0.6.1) 放在 `blockscope-win-x64/blockscope-v0.6.1-x86_64-pc-windows-msvc/blockscope.exe`，原版客户端放在 `tuff-deps/1.20.1.jar`。按上方生图步骤准备 TuffViewer v0.1.4 源码和工具链，单独编译交互测试版，不使用 PNG 导出程序代替。仓库不分发查看器或客户端。
+
+```powershell
+cmake -S tuff_interactive -B build-tuff-interactive -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc
+cmake --build build-tuff-interactive --target tuff_viewer --parallel 5
+python bench_suite.py --heavy --rounds 1
+python plot_bench.py bench_results_heavy.json --output heavy.png
+```
 
 ```bash
 # 默认三轮；正式对比可用五轮，单轮仅用于快速检查
@@ -104,7 +136,7 @@ python bench_suite.py blockscope
 python bench_suite.py tuffviewer
 ```
 
-Windows x64。完整运行写 `bench_results.json`，按查看器运行另存带名称后缀的 JSON；可用 `--output 文件名` 指定。单进程私有提交超过 8 GiB 或系统可用 RAM 低于 3 GiB 时停止。RaXhine 与 Blockscope 单进程限时 60 秒，TuffViewer 限时 45 秒。只运行自己的查看器实例，运行前关闭其他 RaXhine 窗口以免设置互相覆盖。
+Windows x64。完整运行写 `bench_results.json`，Heavy 写 `bench_results_heavy.json`，按查看器运行另存带名称后缀的 JSON；可用 `--output 文件名` 指定。单进程私有提交超过 8 GiB 或系统可用 RAM 低于 3 GiB 时停止。查看器单进程限时 60 秒。运行前关闭其他 RaXhine 窗口以免设置互相覆盖。
 
 ### 4. 采集与复核
 
@@ -113,21 +145,12 @@ Windows x64。完整运行写 `bench_results.json`，按查看器运行另存带
 图中柱高是各指标的中位数，线段为最小值至最大值。`variability` 另含样本数、中位绝对偏差（MAD）与极差占中位数的百分比。失败轮按 0 分参与分数统计，原始指标只统计成功轮；查看 `successful_runs`，避免中位数掩盖失败。未集齐指定轮数、HUD 未导入、缺少必需读数、轮间切换后端或渲染模式均不出综合分。
 
 - **RaXhine**：`--no-limits`，S3 强制 `RXHN_RENDER_MODE=rasterized`。临时设置移动分辨率 100%、静止目标 16 spp，退出恢复；这不代表逐帧验证了采样数。内置轨道测试请求 201 帧，去掉无前序测量的首行，对其余 200 个 `interval_ms` 求均值和 1% Low。本次五项 `trace_sizes` 均为 `1920x1080`。加载从 `Opening file` 到上传完成或 DDA 首次交换，日志缺少起点时使用 mesh_ready + 上传时间。首帧从启动到收到 DDA 首次交换日志，光栅路径没有该事件。
-- **Blockscope**：`--backend auto --greedy-mesh --supersample 1 --force-limits --json`，1920×1080。分成 1 + 33 + 33 + 33 次渲染，保留单进程保护。加载取四批 `parseMs + meshMs` 均值，帧时间按批次帧数加权，峰值取最大，CPU 按总存活时间归一化。首张离屏图为首批解析、构网、渲染之和，不含启动和 PNG 编码。100 次的最慢 1% 恰为四批最大渲染时间中的最大值，**不是显示帧间隔**。
-- **TuffViewer**：完整模式，需要前台桌面，按本次 2560×1440 桌面、1936×1205 窗口和 F2 布局定位控件。脚本会移动鼠标并点击，运行时请勿操作；焦点或布局不符会中止。F2 设置移动 100%、静止目标 16 spp；按 D 移动 1.8 秒后截一次 F3。加载取读取 + 打包 + 上传，帧时间取该次重绘，非 `1000 / DDA FPS`，也不是多帧均值。启动时每次等待 80 ms 再采集候选画面，首帧为从启动到首次核实场景截图的上界，包含截图开销，早于画质设置。F3 不提供逐帧序列。
+- **Blockscope**：`--backend auto --greedy-mesh --supersample 1 --force-limits --json`，1920×1080。Heavy 额外加载原版客户端补齐材质和字体。先单独渲染一张，再按前一批耗时动态分批（每批最多 33 张），每轮共 100 张。加载取各批 `parseMs + meshMs` 均值；帧耗时按批次张数加权，不含解析、构网和 PNG 编码。1% Low 按最慢一张计算，不是交互帧率。
+- **TuffViewer**：Vulkan、1920×1080、运动 1 spp。测试版自动记录 200 次轨道重绘，不再读取 F3 截图。加载取读取、打包与上传之和；使用重绘均值计分，单独记录呈现间隔和首帧。`--import-hud` 仅用于历史截图。
 
-TuffViewer 初始状态为 `HUD_PENDING`。每次启动套件会打印独立的 `HUD directory`，其中按轮次和场景分别保存截图（如 `r02_S1_HeteroCity.png`）。复制目录中的 `template.json` 为 `verified.json`，保留截图指纹，逐张核对并填入读取、打包、上传、重绘（`frame_ms`）、DDA FPS、GPU ms、视口（`1920x1080`）和移动 spp（`1`）。仅当对应 `_first.png` 已显示投影而非进度条时，把 `first_scene_verified` 改为 `true`。
+### 5. VS Code 性能分析
 
-```bash
-# 若只跑了 tuffviewer，导入时也加 tuffviewer；指定过 --output 时沿用同一路径
-# 将 run_xxx 换成此次打印的目录名
-python bench_suite.py --import-hud bench_suite/captures/run_xxx/verified.json
-python plot_bench.py bench_results.json
-# 不装查看器也可直接从已发布的样本重画
-python plot_bench.py assets/results.json
-```
-
-Blockscope 的每轮 100 张离屏图与独立轮次不同：每批 `renderMs.mean` 是一张图的平均渲染毫秒数，按实际张数加权，`(t₁ + 33t₂ + 33t₃ + 33t₄) / 100`。解析、构网和 PNG 编码分别计时，不纳入这个均值。它的倒数表示离屏出图速率，不是交互 FPS。
+通过“运行任务”选择 RaXhine、Tuff 或 Blockscope 的 `profile` 任务，再选普通或 Heavy 场景。结果位于 `bench_suite/profile/`，不参与计分。Tuff 分析构建使用 `build-tools/bin/ninja.exe` 与 `tuff-deps/SDK` 下的 Vulkan SDK。WPR 任务需要管理员权限；普通帧分析不需要。
 
 ## 查看器三轮实测重算：1920×1080，RTX 4060，24 个逻辑处理器
 

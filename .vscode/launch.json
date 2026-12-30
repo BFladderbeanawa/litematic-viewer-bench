@@ -1,0 +1,25 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Tuff interactive benchmark (GDB)",
+      "type": "cppdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/build-tuff-profile/tuff/tuff_interactive.exe",
+      "args": ["--jar", "${workspaceFolder}/tuff-deps/1.20.1.jar", "${workspaceFolder}/bench_suite/S3_TranslucentDepth.litematic"],
+      "cwd": "${workspaceFolder}/build-tuff-profile/tuff",
+      "environment": [
+        {"name": "TUFF_BENCH_FILE", "value": "${workspaceFolder}/bench_suite/profile/live.json"},
+        {"name": "TUFF_BENCH_FRAMES", "value": "201"}
+      ],
+      "MIMode": "gdb",
+      "miDebuggerPath": "gdb.exe",
+      "stopAtEntry": false,
+      "externalConsole": false,
+      "preLaunchTask": "Tuff: build profiler",
+      "setupCommands": [
+        {"description": "Enable GDB pretty printing", "text": "-enable-pretty-printing", "ignoreFailures": true}
+      ]
+    }
+  ]
+}

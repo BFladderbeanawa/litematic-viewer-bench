@@ -1,6 +1,6 @@
 import unittest
 
-from bench_suite import schedule, summarize_runs
+from bench_suite import _tuff_timings, schedule, summarize_runs
 
 
 class RoundStatistics(unittest.TestCase):
@@ -30,6 +30,21 @@ class RoundStatistics(unittest.TestCase):
         self.assertEqual(result['variability']['score']['min'], 0)
         self.assertEqual(result['successful_runs'], 2)
         self.assertEqual(result['frame_ms'], 11)
+
+    def test_tuff_present_stalls_do_not_change_redraw_score(self):
+        report = dict(viewport='1920x1080', motion_spp=1, entity_bvh=True, entity_count=0, sign_count=0,
+                      read_ms=40, pack_ms=0, upload_ms=10, first_frame_ms=500, open_to_ready_ms=200,
+                      frames=[[10, 8, 6]] * 99 + [[110, 12, 7]])
+        result = _tuff_timings(report, 101)
+        self.assertEqual(result['load_ms'], 50)
+        self.assertEqual(result['frame_ms'], 8.04)
+        self.assertEqual(result['present_frame_ms'], 11)
+        self.assertEqual(result['low_1pct_fps'], 83.33)
+        self.assertEqual(result['present_low_1pct_fps'], 9.09)
+        for bad in (dict(viewport='960x540'), dict(motion_spp=4), dict(frames=report['frames'][:-1]),
+                    dict(frames=[[10, float('nan'), 6]] * 100), dict(upload_ms=-1)):
+            with self.assertRaises(ValueError):
+                _tuff_timings(report | bad, 101)
 
     def test_rotation_preserves_all_pairings(self):
         viewers = ['raxhine', 'blockscope', 'tuffviewer']

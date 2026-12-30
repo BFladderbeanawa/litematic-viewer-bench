@@ -1,8 +1,6 @@
 import argparse
 import collections
 import contextlib
-import ctypes
-from ctypes import wintypes
 import json
 import hashlib
 import math
@@ -16,28 +14,16 @@ import threading
 import time
 import winreg as reg
 
-from PIL import Image, ImageStat
-import pywintypes
-import win32api
-import win32con
-import win32gui
-import win32process
-import win32ui
-
 import bench_metrics
-
-_print_window = ctypes.windll.user32.PrintWindow
-_print_window.argtypes = (wintypes.HWND, wintypes.HDC, wintypes.UINT)
-_print_window.restype = wintypes.BOOL
-_PW_RENDERFULLCONTENT = 2
 
 ROOT = pathlib.Path(__file__).resolve().parent
 SUITE_DIR = ROOT / "bench_suite"
 PACK_ZIP = ROOT / "StressColors.zip"
 
 RXHN_EXE = ROOT / "rxhn-win-x64" / "rxhn.exe"
-BS_EXE = ROOT / "blockscope-win-x64" / "blockscope-90a2142-windows-x64" / "blockscope.exe"
-TUFF_EXE = ROOT / "tuffviewer-win-x64" / "TuffViewer" / "tuff_viewer.exe"
+BS_EXE = ROOT / "blockscope-win-x64" / "blockscope-v0.6.1-x86_64-pc-windows-msvc" / "blockscope.exe"
+TUFF_EXE = ROOT / 'build-tuff-interactive' / 'tuff' / 'tuff_interactive.exe'
+TUFF_JAR = ROOT / 'tuff-deps' / '1.20.1.jar'
 
 SCENARIOS = [
     ("S1_HeteroCity", SUITE_DIR / "S1_HeteroCity.litematic"),
@@ -46,6 +32,7 @@ SCENARIOS = [
     ("S4_EntityLayers", SUITE_DIR / "S4_EntityLayers.litematic"),
     ("S5_BlockEntityMix", SUITE_DIR / "S5_BlockEntityMix.litematic"),
 ]
+HEAVY_SCENARIOS = [(f'{name}_Heavy', SUITE_DIR / f'{name}_Heavy.litematic') for name, _ in SCENARIOS]
 
 HUD_DIR = ROOT / 'bench_suite' / 'captures'
 
@@ -84,7 +71,7 @@ def rxhn_settings():
                     reg.SetValueEx(view, k, 0, v[1], v[0])
 
 
-def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
+def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None, *, profile=False):
     t_open = None
     t_resident = None
     upload_total_ms = None
@@ -153,6 +140,8 @@ def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
         else:
             load_ms = None
         frame_ms = statistics.fmean(intervals)
+        if profile:
+            result['native_frames'] = rows
         return dict(result, load_ms=round(load_ms, 2) if load_ms is not None else None,
                     frame_ms=round(frame_ms, 3), fps=round(1000 / frame_ms, 2),
                     cpu_ms=round(statistics.fmean(r['render_cpu_ms'] for r in rows), 3),
@@ -164,7 +153,7 @@ def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
                     intervals_ms=intervals, low_1pct_fps=bench_metrics.low_fps(intervals))
 
 
-def _blockscope_batch(file_path, iterations, timeout_s):
+def _blockscope_batch(file_path, iterations, timeout_s, *, profile=False):
     cmd = [
         str(BS_EXE),
         "bench",
@@ -179,6 +168,9 @@ def _blockscope_batch(file_path, iterations, timeout_s):
         "--force-limits",
         "--json",
     ]
+    if file_path.stem.endswith('_Heavy'):
+        # Supply the vanilla models, entity textures and font missing from the overlay.
+        cmd.extend(['--client-jar', str(TUFF_JAR)])
     with tempfile.TemporaryFile() as out_f:
         with bench_metrics.measured(cmd, timeout_s, cwd=BS_EXE.parent, stdout=out_f, stderr=subprocess.DEVNULL) as monitor:
             monitor.wait()
@@ -197,21 +189,36 @@ def _blockscope_batch(file_path, iterations, timeout_s):
                   iterations=data['iterations'], diagnostics=collections.Counter(d['code'] for d in report['diagnostics']),
                   first_frame_source='offscreen_no_swap')
     result['render_ms'] = data['renderMs']
+    result['total_ms'] = data['totalMs']
+    if profile:
+        result['phases_ms'] = {'Scene parse': data['parseMs'], 'Mesh preparation': data['meshMs'],
+                               'Offscreen render': frame_ms, 'PNG encode': data['pngMs']['mean']}
     return result
 
 
+def _batch_size(batch, timeout_s):
+    # totalMs includes PNG encoding but not startup, asset loading or meshing.
+    total = batch['total_ms']
+    overhead_ms = max(0, batch['wall_s'] * 1000 - batch['iterations'] * total['mean'])
+    available_ms = timeout_s * 800 - overhead_ms
+    return min(33, max(1, int(available_ms / max(1, total['max']))))
+
+
 def run_blockscope(file_path, timeout_s=60):
-    # A single-image batch isolates the first render. Split the other 99 so
-    # even slow CPU transparency runs retain the per-process safety timeout.
+    # Isolate the first render. Reserve 20% of each process timeout for variance.
     batches = []
-    for count in (1, 33, 33, 33):
+    remaining = 100
+    while remaining:
+        count = min(remaining, _batch_size(batches[-1], timeout_s)) if batches else 1
         batch = _blockscope_batch(file_path, count, timeout_s)
         if batch['status'] != 'OK':
             return batch
         if batch['iterations'] != count or (batches and batch['backend'] != batches[0]['backend']):
             return dict(batch, status='INCONSISTENT_BATCH')
         batches.append(batch)
+        remaining -= count
     result = batches[0].copy()
+    result.pop('total_ms')
     result['batches'] = batches
     result['iterations'] = 100
     for key in ('peak_pb_mib', 'peak_ws_mib', 'peak_vram_mib'):
@@ -233,166 +240,51 @@ def run_blockscope(file_path, timeout_s=60):
     return result
 
 
-def _find_window(pid):
-    found = []
-    def cb(hwnd, _):
-        if win32process.GetWindowThreadProcessId(hwnd)[1] == pid and win32gui.IsWindowVisible(hwnd):
-            r = win32gui.GetWindowRect(hwnd)
-            if r[2] > r[0] and r[3] > r[1]:
-                found.append(((r[2] - r[0]) * (r[3] - r[1]), hwnd, win32gui.GetWindowText(hwnd)))
-    win32gui.EnumWindows(cb, None)
-    if not found:
-        return None, ""
-    _, hwnd, title = max(found)
-    return hwnd, title
+def _tuff_timings(data, frames):
+    rows = data['frames']
+    if (data['viewport'] != '1920x1080' or data['motion_spp'] != 1
+            or len(rows) != frames - 1 or not rows):
+        raise ValueError('unexpected mode or incomplete orbit')
+    stages = [data[k] for k in ('read_ms', 'pack_ms', 'upload_ms')]
+    if (not all(math.isfinite(v) and v >= 0 for v in stages) or sum(stages) <= 0
+            or not all(math.isfinite(data[k]) and data[k] > 0 for k in ('first_frame_ms', 'open_to_ready_ms'))
+            or any(len(row) != 3 or not all(math.isfinite(v) and v > 0 for v in row) for row in rows)):
+        raise ValueError('invalid native timings')
+    intervals, redraw, gpu = zip(*rows)
+    # Keep F3's draw + preview upload boundary for scoring. Present intervals
+    # also include the UI and swap-chain pacing; report them separately.
+    frame_ms = statistics.fmean(redraw)
+    return dict(backend='Vulkan', dda=True, frame_source='tuff_native_redraw_v1',
+                viewport=data['viewport'], motion_spp=data['motion_spp'], entity_bvh=data['entity_bvh'],
+                entity_count=data['entity_count'], sign_count=data['sign_count'],
+                read_ms=stages[0], pack_ms=stages[1], upload_ms=stages[2], load_ms=round(sum(stages), 3),
+                open_to_ready_ms=data['open_to_ready_ms'], first_frame_ms=data['first_frame_ms'],
+                first_frame_source='launch_to_scene_present', intervals_ms=intervals,
+                redraw_samples_ms=redraw, gpu_samples_ms=gpu,
+                frame_ms=round(frame_ms, 3), fps=round(1000 / frame_ms, 2),
+                low_1pct_fps=bench_metrics.low_fps(redraw),
+                present_frame_ms=round(statistics.fmean(intervals), 3),
+                present_low_1pct_fps=bench_metrics.low_fps(intervals),
+                redraw_ms=round(frame_ms, 3), gpu_ms=round(statistics.fmean(gpu), 3))
 
 
-def _capture(hwnd):
-    l, t, r, b = win32gui.GetWindowRect(hwnd)
-    w, h = r - l, b - t
-    if w <= 16 or h <= 16:
-        return None
-    src = win32gui.GetWindowDC(hwnd)
-    dc = bmp = None
-    try:
-        dc = win32gui.CreateCompatibleDC(src)
-        bmp = win32gui.CreateCompatibleBitmap(src, w, h)
-        old = win32gui.SelectObject(dc, bmp)
+def run_tuffviewer(file_path, frames=201, timeout_s=60):
+    with tempfile.TemporaryDirectory() as td:
+        report = pathlib.Path(td) / 'bench.json'
+        env = dict(os.environ, TUFF_BENCH_FILE=str(report), TUFF_BENCH_FRAMES=str(frames))
+        cmd = [str(TUFF_EXE), '--jar', str(TUFF_JAR), str(file_path.resolve())]
+        with bench_metrics.measured(cmd, timeout_s, cwd=TUFF_EXE.parent, env=env) as monitor:
+            monitor.wait()
+        result = monitor.result
+        if result['status'] != 'OK':
+            return result
+        if not report.exists():
+            return dict(result, status='NO_FRAMES')
         try:
-            if not _print_window(hwnd, dc, _PW_RENDERFULLCONTENT):
-                return None
-        finally:
-            win32gui.SelectObject(dc, old)
-        bits = win32ui.CreateBitmapFromHandle(bmp).GetBitmapBits(True)
-    finally:
-        if bmp:
-            win32gui.DeleteObject(bmp)
-        if dc:
-            win32gui.DeleteDC(dc)
-        win32gui.ReleaseDC(hwnd, src)
-    return Image.frombytes('RGB', (w, h), bits, 'raw', 'BGRX', 0, 1)
-
-
-class CaptureError(Exception):
-    pass
-
-
-def _capture_tuff(monitor, capture, start):
-    def pause(seconds):
-        if not monitor.wait(seconds):
-            raise CaptureError('EARLY_EXIT')
-
-    hwnd = None
-    while not hwnd:
-        pause(0.015)
-        hwnd, _ = _find_window(monitor.app.pid)
-    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
-    win32gui.SetWindowPos(hwnd, win32con.HWND_TOP, 0, 0, 1936, 1205, win32con.SWP_SHOWWINDOW)
-    # A newly visible Win32 window can still be waiting for activation.
-    if win32gui.GetForegroundWindow() != hwnd:
-        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
-        while win32gui.GetForegroundWindow() != hwnd:
-            if time.perf_counter() - start >= 3:
-                raise CaptureError('FOCUS_OR_LAYOUT_CHANGED')
-            pause(0.025)
-
-    def focus():
-        if (win32gui.GetForegroundWindow() != hwnd or win32process.GetWindowThreadProcessId(hwnd)[1] != monitor.app.pid
-                or win32gui.GetWindowRect(hwnd) != (0, 0, 1936, 1205)):
-            raise CaptureError('FOCUS_OR_LAYOUT_CHANGED')
-
-    def key(vk, down):
-        lp = 1 | (ctypes.windll.user32.MapVirtualKeyW(vk, 0) << 16)
-        win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN if down else win32con.WM_KEYUP,
-                             vk, lp if down else lp | 0xC0000000)
-
-    def tap(vk):
-        focus()
-        key(vk, True)
-        key(vk, False)
-        pause(0.2)
-
-    def point(x, y):
-        focus()
-        pos = (x, y)
-        if win32gui.WindowFromPoint(pos) != hwnd:
-            raise CaptureError('OCCLUDED')
-        win32api.SetCursorPos(pos)
-        pause(0.05)
-        focus()
-        if win32api.GetCursorPos() != pos or win32gui.WindowFromPoint(pos) != hwnd:
-            raise CaptureError('POINTER_CHANGED')
-
-    def click(x, y, end=None):
-        point(x, y)
-        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
-        try:
-            pause(0.06)
-            if end:
-                point(end, y)
-        finally:
-            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
-        pause(0.18)
-
-    # The translucent progress overlay can have high contrast at the centre.
-    # Inspect only this HWND, outside the progress strip. Require manual
-    # verification of the saved candidate before reporting a first frame.
-    candidate = capture.with_name(capture.stem + '_first.png')
-    while time.perf_counter() - start < 4:
-        pause(0.08)
-        focus()
-        frame = _capture(hwnd)
-        if frame is None:
-            continue
-        elapsed = round(1000 * (time.perf_counter() - start), 2)
-        patch = frame.crop((648, 365, 1288, 845))
-        if all(max(ImageStat.Stat(patch.crop((0, y, 640, y + 100))).mean) > 70 for y in (0, 380)):
-            patch.save(candidate)
-            monitor.result.update(first_candidate_ms=elapsed,
-                                  first_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
-            break
-    pause(0.45)
-    tap(win32con.VK_F2)
-    old = win32api.GetCursorPos()
-    try:
-        click(1700, 138)
-        click(1690, 215, 1770)
-        click(1690, 285)
-        click(1690, 360)
-    finally:
-        if win32gui.GetForegroundWindow() == hwnd:
-            win32api.SetCursorPos(old)
-    tap(win32con.VK_F2)
-    tap(win32con.VK_F3)
-    pause(0.3)
-    focus()
-    key(ord('D'), True)
-    try:
-        pause(1.8)
-        focus()
-        image = _capture(hwnd)
-    finally:
-        if win32gui.IsWindow(hwnd):
-            key(ord('D'), False)
-    if image is None:
-        raise CaptureError('CAPTURE_FAILED')
-    return image.crop((10, 85, 340, 420))
-
-
-def run_tuffviewer(file_path, capture, timeout_s=45):
-    ctypes.windll.user32.SetProcessDPIAware()
-    with bench_metrics.measured([str(TUFF_EXE), str(file_path)], timeout_s, cwd=TUFF_EXE.parent) as monitor:
-        try:
-            image = _capture_tuff(monitor, capture, monitor.start)
-        except (CaptureError, pywintypes.error) as exc:
-            monitor.result['capture_error'] = repr(exc)
-            if monitor.status == 'OK':
-                monitor.status = str(exc) if isinstance(exc, CaptureError) else 'WINDOW_ERROR'
-    if monitor.status == 'OK':
-        image.save(capture)
-        monitor.result.update(status='HUD_PENDING', capture=capture.stem,
-                              hud_sha256=hashlib.sha256(capture.read_bytes()).hexdigest())
-    return monitor.result
+            result.update(_tuff_timings(json.loads(report.read_text(encoding='utf-8')), frames))
+        except (KeyError, TypeError, ValueError) as exc:
+            return dict(result, status='INVALID_REPORT', report_error=str(exc))
+        return result
 
 
 RUNNERS = {'raxhine': run_raxhine, 'blockscope': run_blockscope, 'tuffviewer': run_tuffviewer}
@@ -400,7 +292,8 @@ RUNNERS = {'raxhine': run_raxhine, 'blockscope': run_blockscope, 'tuffviewer': r
 
 RUN_METRICS = ('load_ms', 'frame_ms', 'fps', 'peak_pb_mib', 'peak_ws_mib', 'peak_vram_mib',
                'cpu_usage_pct', 'first_frame_ms', 'first_offscreen_ms', 'low_1pct_fps',
-               'offscreen_low_1pct_fps', 'gpu_ms', 'cpu_ms', 'score')
+               'offscreen_low_1pct_fps', 'gpu_ms', 'cpu_ms', 'present_frame_ms', 'present_low_1pct_fps',
+               'open_to_ready_ms', 'score')
 
 
 def summarize_runs(runs, expected):
@@ -414,7 +307,8 @@ def summarize_runs(runs, expected):
         return summary
     if measured:
         first = measured[0]
-        for key in ('backend', 'render_device', 'dda', 'trace_sizes', 'viewport', 'motion_spp'):
+        for key in ('backend', 'render_device', 'dda', 'trace_sizes', 'viewport', 'motion_spp',
+                    'frame_source', 'entity_bvh'):
             if any(run.get(key) != first.get(key) for run in measured):
                 summary['status'] = 'INCONSISTENT_MODE'
                 return summary
@@ -436,14 +330,14 @@ def summarize_runs(runs, expected):
     return summary
 
 
-def save(summary, path):
+def save(summary, path, scenarios=SCENARIOS):
     for viewer in summary['results'].values():
-        scenarios = viewer['scenarios']
-        for name, row in scenarios.items():
-            scenarios[name] = summarize_runs(row['runs'], summary['rounds'])
-        scores = [row['score'] for row in scenarios.values()]
+        scene_rows = viewer['scenarios']
+        for name, row in scene_rows.items():
+            scene_rows[name] = summarize_runs(row['runs'], summary['rounds'])
+        scores = [row['score'] for row in scene_rows.values()]
         viewer['average_score'] = (round(statistics.fmean(scores), 2)
-                                   if len(scores) == len(SCENARIOS) and None not in scores else None)
+                                   if len(scores) == len(scenarios) and None not in scores else None)
     tmp = path.with_suffix('.tmp')
     tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
     tmp.replace(path)
@@ -481,12 +375,12 @@ def import_hud(summary, path):
 HUD_FIELDS = ('read_ms', 'pack_ms', 'upload_ms', 'frame_ms', 'fps', 'gpu_ms', 'viewport', 'motion_spp')
 
 
-def schedule(viewers, rounds):
+def schedule(viewers, rounds, scenarios=SCENARIOS):
     for index in range(rounds):
         start = index % len(viewers)
-        offset = index % len(SCENARIOS)
+        offset = index % len(scenarios)
         for viewer in viewers[start:] + viewers[:start]:
-            for name, source in SCENARIOS[offset:] + SCENARIOS[:offset]:
+            for name, source in scenarios[offset:] + scenarios[:offset]:
                 yield index + 1, viewer, name, source
 
 
@@ -495,6 +389,7 @@ def main():
     parser.add_argument('viewers', nargs='*')
     parser.add_argument('--output', type=pathlib.Path)
     parser.add_argument('--rounds', type=int, default=3, help='independent runs per viewer and scene (default: 3)')
+    parser.add_argument('--heavy', action='store_true', help='benchmark the generated S1–S5 _Heavy fixtures')
     parser.add_argument('--import-hud', type=pathlib.Path)
     args = parser.parse_args()
     if args.rounds < 1:
@@ -502,7 +397,10 @@ def main():
     viewers = args.viewers or list(RUNNERS)
     if set(viewers) - RUNNERS.keys() or len(set(viewers)) != len(viewers):
         parser.error('choose distinct viewers: ' + ', '.join(RUNNERS))
-    filename = 'bench_results' + ('' if len(viewers) == len(RUNNERS) else '_' + '_'.join(viewers))
+    scenarios = HEAVY_SCENARIOS if args.heavy else SCENARIOS
+    filename = 'bench_results_heavy' if args.heavy else 'bench_results'
+    if len(viewers) != len(RUNNERS):
+        filename += '_' + '_'.join(viewers)
     path = args.output or ROOT / (filename + '.json')
     formula = {k: dict(weight=w, reference=r) for k, (w, r) in bench_metrics.FORMULA.items()}
     if args.import_hud:
@@ -512,35 +410,34 @@ def main():
         import_hud(summary, args.import_hud)
         save(summary, path)
     else:
+        if args.heavy and not all(path.is_file() for _, path in scenarios):
+            parser.error('missing fixtures; run: python generate.py bench_suite --heavy-suite')
         summary = dict(formula=formula, rounds=args.rounds, aggregation='median_of_run_scores',
                        logical_cpus=bench_metrics.LOGICAL_CPUS, sample_period_ms=1000 * bench_metrics.PERIOD,
                        results={v: {'scenarios': {}} for v in viewers})
+        programs = {'tuffviewer': TUFF_EXE, 'blockscope': BS_EXE, 'raxhine': RXHN_EXE}
+        for viewer in viewers:
+            with programs[viewer].open('rb') as binary:
+                summary['results'][viewer]['exe_sha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
         if 'blockscope' in viewers:
-            with BS_EXE.open('rb') as binary:
-                summary['results']['blockscope']['exe_sha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
-        if 'tuffviewer' in viewers:
-            HUD_DIR.mkdir(parents=True, exist_ok=True)
-            folder = pathlib.Path(tempfile.mkdtemp(prefix='run_', dir=HUD_DIR))
-            summary['capture_dir'] = folder.name
-            print('HUD directory:', folder, flush=True)
-        for number, viewer, name, source in schedule(viewers, args.rounds):
+            summary['results']['blockscope']['version'] = '0.6.1'
+        if 'tuffviewer' in viewers or (args.heavy and 'blockscope' in viewers):
+            with TUFF_JAR.open('rb') as jar:
+                digest = hashlib.file_digest(jar, 'sha256').hexdigest()
+            if 'tuffviewer' in viewers:
+                summary['results']['tuffviewer']['jar_sha256'] = digest
+            if args.heavy and 'blockscope' in viewers:
+                summary['results']['blockscope']['jar_sha256'] = digest
+        for number, viewer, name, source in schedule(viewers, args.rounds, scenarios):
             opts = {}
             if viewer == 'raxhine' and name.startswith('S3_'):
                 opts['render_mode'] = 'rasterized'
-            if viewer == 'tuffviewer':
-                opts['capture'] = folder / f'r{number:02}_{name}.png'
             row = RUNNERS[viewer](source, **opts)
             row['round'] = number
             scenes = summary['results'][viewer]['scenarios']
             scenes.setdefault(name, {'runs': []})['runs'].append(row)
-            save(summary, path)
+            save(summary, path, scenarios)
             print(f'{number}/{args.rounds}', viewer, name, row['status'], row['score'], flush=True)
-            if row['status'] in ('POINTER_CHANGED', 'FOCUS_OR_LAYOUT_CHANGED', 'OCCLUDED', 'WINDOW_ERROR'):
-                break
-        if 'tuffviewer' in viewers:
-            template = {name: dict(dict.fromkeys(HUD_FIELDS), hud_sha256=row['hud_sha256'], first_scene_verified=False)
-                        for name, row in _pending_captures(summary)}
-            (folder / 'template.json').write_text(json.dumps(template, indent=2), encoding='utf-8')
     for key, viewer in summary['results'].items():
         print(key, viewer['average_score'])
     print('Saved', path)

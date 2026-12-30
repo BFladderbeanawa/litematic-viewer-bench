@@ -12,6 +12,14 @@ WOODS = 'oak spruce birch jungle acacia dark_oak'.split()
 MAX_BYTES = 64_000_000
 PRISM_BLOCKS = (1 << 23) // 6
 
+HEAVY_SUITE = {
+    'S1_HeteroCity': ('s1_city', 320, 256),
+    'S2_ComplexModels': ('s2_complex', 192, 160),
+    'S3_TranslucentDepth': ('s3_aquarium', 192, 128),
+    'S4_EntityLayers': ('s4_entities', 128, 96),
+    'S5_BlockEntityMix': ('s5_be_text', 128, 96),
+}
+
 OPAQUE_CITY_BLOCKS = (
     [f'{c}_concrete' for c in COLORS]
     + [f'{c}_terracotta' for c in COLORS[:8]]
@@ -269,9 +277,8 @@ def _pack_fast(cells, width):
     return _pack_palette_array(cells, width)
 
 
-def s1_city_regions(side=256, height=192):
-    # 256x192x256 (12.6M volume), 4x3x4 adjacent 64^3 regions, ~70-75% filled
-    # High-frequency heterogeneous 32 opaque blocks per 8^3 cell
+def s1_city_regions(side=256, height=192, *, heavy=False):
+    # Narrower city blocks expose more faces instead of burying the extra volume.
     rng = np.random.default_rng(20261230)
     rsize = 64
     palette = nbt.List[nbt.Compound]([block('air')])
@@ -282,17 +289,16 @@ def s1_city_regions(side=256, height=192):
     size = vector(rsize)
     regions = nbt.Compound()
     total_blocks = 0
-    # Prebuild a 64x64x64 high-frequency base tile and permute per region for speed + non-periodicity
-    zyx = np.indices((rsize, rsize, rsize), dtype=np.uint8)
-    cell_mask = ((zyx[0] & 7) < 7) & ((zyx[1] & 7) < 7) & ((zyx[2] & 7) < 7)  # ~67% base fill
+    pitch = 4 if heavy else 8
+    core = np.arange(rsize) % pitch != pitch - 1
+    cell_mask = core[:, None, None] & core[None, :, None] & core[None, None, :]
     for ry in range(0, height, rsize):
         for rz in range(0, side, rsize):
             for rx in range(0, side, rsize):
                 # Mix deterministic cell structure with pseudo-random high-frequency blocks
                 noise = rng.integers(1, 32, size=(rsize, rsize, rsize), dtype=np.uint8)
-                # Add fine-grained air pockets (~25% total air) to defeat empty-brick skipping AND greedy merge
-                keep = cell_mask | (rng.random((rsize, rsize, rsize)) < 0.22)
-                cells = np.where(keep, noise, 0).astype(np.uint8)
+                keep = cell_mask | (rng.random(cell_mask.shape) < 0.22)
+                cells = np.where(keep, noise, 0)
                 total_blocks += int(np.count_nonzero(cells))
                 words = _pack_fast(cells, width)
                 pos = nbt.Compound(x=nbt.Int(rx), y=nbt.Int(ry), z=nbt.Int(rz))
@@ -300,7 +306,7 @@ def s1_city_regions(side=256, height=192):
     return regions, total_blocks
 
 
-def _build_complex_palette():
+def _build_complex_palette(*, heavy=False):
     palette = nbt.List[nbt.Compound]([block('air')])
     facings = ('north', 'south', 'east', 'west')
     halves = ('top', 'bottom')
@@ -311,7 +317,7 @@ def _build_complex_palette():
                 palette.append(block(mat, facing=f, half=h, shape='straight', waterlogged=False))
     # Slabs (8 materials x 2 types = 16)
     for mat in ('oak_slab', 'spruce_slab', 'stone_slab', 'cobblestone_slab',
-                'brick_slab', 'deepslate_tile_slab', 'quartz_slab', 'copper_slab'):
+                'brick_slab', 'deepslate_tile_slab', 'quartz_slab', 'cut_copper_slab' if heavy else 'copper_slab'):
         for t in ('bottom', 'top'):
             palette.append(block(mat, type=t, waterlogged=False))
     # Fences & Walls (16 connection states x 2 = 32)
@@ -360,11 +366,18 @@ def _build_complex_palette():
     return palette
 
 
-def s2_complex_regions(side=192, height=160):
-    # 192x160x192 (5.9M volume), 3x2x3 regions (64x80x64), ~3.5M non-air complex blockstates
+def s2_complex_regions(side=192, height=160, *, heavy=False):
     rng = np.random.default_rng(20261231)
-    palette = _build_complex_palette()
+    palette = _build_complex_palette(heavy=heavy)
     n_states = len(palette)
+    if heavy:
+        # Weight multipart models without duplicating palette entries. Keep the
+        # full model mix and replace a quarter of occupied slots, not the air.
+        multipart = np.array([i for i, state in enumerate(palette)
+                              if state['Name'] in ('minecraft:hopper', 'minecraft:grindstone')
+                              or (state['Name'] in ('minecraft:oak_fence', 'minecraft:cobblestone_wall')
+                                  and sum(state['Properties'][d] in ('true', 'low')
+                                          for d in ('north', 'south', 'east', 'west')) >= 3)], dtype=np.uint8)
     width = max(2, (n_states - 1).bit_length())  # 8 bits
     rx_s, ry_s, rz_s = 64, 80, 64
     size = nbt.Compound(x=nbt.Int(rx_s), y=nbt.Int(ry_s), z=nbt.Int(rz_s))
@@ -373,10 +386,12 @@ def s2_complex_regions(side=192, height=160):
     for ry in range(0, height, ry_s):
         for rz in range(0, side, rz_s):
             for rx in range(0, side, rx_s):
-                # ~60% non-air complex blocks interleaved in 3D
-                states = rng.integers(1, n_states, size=(ry_s, rz_s, rx_s), dtype=np.uint16)
-                mask = rng.random((ry_s, rz_s, rx_s)) < 0.60
-                cells = np.where(mask, states, 0).astype(np.uint16)
+                cells = rng.integers(1, n_states, size=(ry_s, rz_s, rx_s), dtype=np.uint16)
+                density = rng.random(cells.shape)
+                if heavy:
+                    detailed = density < 0.18
+                    cells[detailed] = rng.choice(multipart, size=np.count_nonzero(detailed))
+                cells[density >= (0.72 if heavy else 0.60)] = 0
                 total_blocks += int(np.count_nonzero(cells))
                 words = _pack_fast(cells, width)
                 pos = nbt.Compound(x=nbt.Int(rx), y=nbt.Int(ry), z=nbt.Int(rz))
@@ -384,10 +399,7 @@ def s2_complex_regions(side=192, height=160):
     return regions, total_blocks
 
 
-def s3_aquarium_regions(side=192, height=128):
-    # 192x128x192 (4.7M volume), 2x1x2 regions (96x128x96)
-    # Opaque structural frames + 25-35% translucent layers (stained glass, panes, water)
-    # Staggered vertical & horizontal sheets so sightlines cross 16-32 translucent interfaces
+def s3_aquarium_regions(side=192, height=128, *, heavy=False):
     rng = np.random.default_rng(20270101)
     palette = nbt.List[nbt.Compound]([block('air')])
     # 1..4: opaque frame blocks
@@ -410,9 +422,10 @@ def s3_aquarium_regions(side=192, height=128):
     y_idx, z_idx, x_idx = np.ogrid[:ry_s, :rz_s, :rx_s]
     # Opaque structural grid (beams/pillars every 16 blocks + floor/ceiling slabs)
     opaque_frame = ((y_idx % 16 == 0) & ((x_idx % 8 == 0) | (z_idx % 8 == 0))) | ((x_idx % 16 == 0) & (z_idx % 16 == 0))
-    # Translucent sheets every 6 blocks along X and Z (gives ~16-32 layers across 192 width)
-    glass_x = (x_idx % 6 == 2) & ((y_idx % 16) > 0)
-    glass_z = (z_idx % 6 == 4) & ((y_idx % 16) > 0)
+    # Both pitches divide a region exactly; keep sheets off the pillars.
+    pitch = 4 if heavy else 6
+    glass_x = (x_idx % pitch == 2) & ((y_idx % 16) > 0)
+    glass_z = (z_idx % pitch == (1 if heavy else 4)) & ((y_idx % 16) > 0)
     # Water pools in lower half of each 16-block tier
     water_pool = ((y_idx % 16) >= 1) & ((y_idx % 16) <= 4) & ((x_idx % 16) >= 3) & ((x_idx % 16) <= 12) & ((z_idx % 16) >= 3) & ((z_idx % 16) <= 12)
 
@@ -436,9 +449,9 @@ def s3_aquarium_regions(side=192, height=128):
     return regions, total_blocks
 
 
-def s4_entities_region(side=128, height=96, n_entities=24576):
-    # 128x96x128 gallery building (~1.0M blocks) + 24,576 mixed legal entities
-    # Concentrated in multi-story halls with 2-4 layers of natural occlusion
+def s4_entities_region(side=128, height=96, n_entities=None, *, heavy=False):
+    if n_entities is None:
+        n_entities = 49152 if heavy else 24576
     rng = np.random.default_rng(20270102)
     palette = nbt.List[nbt.Compound]([block('air')])
     for name in ('smooth_stone', 'oak_planks', 'deepslate_tiles', 'glass', 'sea_lantern', 'oak_stairs'):
@@ -448,6 +461,10 @@ def s4_entities_region(side=128, height=96, n_entities=24576):
     floors = (y_idx % 12 == 0)
     walls = ((x_idx % 32 == 0) | (z_idx % 32 == 0)) & ((y_idx % 12) < 9)
     pillars = ((x_idx % 8 == 0) & (z_idx % 8 == 0))
+    if heavy:
+        # Cut atriums and windows so sightlines can reach several gallery levels.
+        floors = floors & ((x_idx % 16 < 8) | (z_idx % 16 < 8))
+        walls = walls & ((y_idx % 12 < 2) | (y_idx % 12 > 7))
     cells = np.zeros((height, side, side), dtype=np.uint8)
     cells = np.where(floors, 1, cells)
     cells = np.where(walls, 2, cells)
@@ -458,7 +475,7 @@ def s4_entities_region(side=128, height=96, n_entities=24576):
     count = int(np.count_nonzero(cells))
     words = _pack_fast(cells, width)
 
-    # Build 24,576 mixed entities distributed across the 8 gallery floors
+    # Spread the same three entity types across all gallery floors.
     ents = nbt.List[nbt.Compound]()
     xs = rng.uniform(2.0, side - 2.0, n_entities)
     zs = rng.uniform(2.0, side - 2.0, n_entities)
@@ -504,9 +521,7 @@ def s4_entities_region(side=128, height=96, n_entities=24576):
     return reg, count
 
 
-def s5_be_text_regions(side=128, height=96):
-    # 128x96x128, 2x1x2 regions (64x96x64); ~20k BEs (12k signs + 8k chests/furnaces)
-    # Distributed across multi-story halls with non-cubic blocks mixed in
+def s5_be_text_regions(side=128, height=96, *, heavy=False):
     rng = np.random.default_rng(20270103)
     palette = nbt.List[nbt.Compound]([block('air')])
     # 1..4: structure & non-cubic blocks
@@ -529,9 +544,9 @@ def s5_be_text_regions(side=128, height=96):
     y_idx, z_idx, x_idx = np.ogrid[:ry_s, :rz_s, :rx_s]
     floors = (y_idx % 8 == 0)
     be_layer = (y_idx % 8 == 1)
-    # Grid of BE positions: every 4 blocks in X and Z -> (16*16) * 12 floors = 3072 per region, x4 = 12,288 signs
-    sign_mask = be_layer & ((x_idx % 4 == 1) & (z_idx % 4 == 1))
-    chest_mask = be_layer & ((x_idx % 4 == 3) & (z_idx % 4 == 1))  # 12,288 chests/furnaces
+    rows = z_idx % (2 if heavy else 4) == 1
+    sign_mask = be_layer & (x_idx % 4 == 1) & rows
+    chest_mask = be_layer & (x_idx % 4 == 3) & rows
     decor_mask = be_layer & ((x_idx % 4 == 2) & (z_idx % 4 == 3))
 
     for rz in range(0, side, rz_s):
@@ -546,12 +561,12 @@ def s5_be_text_regions(side=128, height=96):
             tiles = nbt.List[nbt.Compound]()
             sy, sz, sx = np.nonzero(sign_mask)
             for idx, (yp, zp, xp) in enumerate(zip(sy.tolist(), sz.tolist(), sx.tolist())):
-                glow = 1 if (idx % 10 == 0) else 0
+                glow = idx % (2 if heavy else 10) == 0
                 msg = nbt.List[nbt.String]([
                     nbt.String(f'{{"text":"Hall {rx+xp},{yp}"}}'),
                     nbt.String(f'{{"text":"Row {rz+zp}"}}'),
-                    nbt.String('{"text":""}'),
-                    nbt.String('{"text":""}'),
+                    nbt.String(f'{{"text":"Level {yp // 8 + 1}"}}' if heavy else '{"text":""}'),
+                    nbt.String(f'{{"text":"Rack {idx:04d}"}}' if heavy else '{"text":""}'),
                 ])
                 front = nbt.Compound(has_glowing_text=nbt.Byte(glow), color=nbt.String('white'), messages=msg)
                 t_entry = nbt.Compound(
@@ -560,7 +575,7 @@ def s5_be_text_regions(side=128, height=96):
                     is_waxed=nbt.Byte(1),
                     front_text=front,
                 )
-                if idx % 10 == 0:
+                if heavy or glow:
                     t_entry['back_text'] = front
                 tiles.append(t_entry)
             cy, cz, cx = np.nonzero(chest_mask)
@@ -605,7 +620,7 @@ def projection_height(side, pattern, height):
     return side if height is None else height
 
 
-def generate(side, pattern, height=None):
+def generate(side, pattern, height=None, *, heavy=False):
     height = projection_height(side, pattern, height)
     if pattern in ('cloud', 'sparse'):
         regions, count = cloud(side, pattern == 'sparse')
@@ -618,23 +633,23 @@ def generate(side, pattern, height=None):
         main, count = signs_region(side)
         regions = nbt.Compound(Main=main)
     elif pattern == 's1_city':
-        regions, count = s1_city_regions(side, height)
+        regions, count = s1_city_regions(side, height, heavy=heavy)
     elif pattern == 's2_complex':
-        regions, count = s2_complex_regions(side, height)
+        regions, count = s2_complex_regions(side, height, heavy=heavy)
     elif pattern == 's3_aquarium':
-        regions, count = s3_aquarium_regions(side, height)
+        regions, count = s3_aquarium_regions(side, height, heavy=heavy)
     elif pattern == 's4_entities':
-        main, count = s4_entities_region(side, height)
+        main, count = s4_entities_region(side, height, heavy=heavy)
         regions = nbt.Compound(Main=main)
     elif pattern == 's5_be_text':
-        regions, count = s5_be_text_regions(side, height)
+        regions, count = s5_be_text_regions(side, height, heavy=heavy)
     else:
         main, count = filled_region(side, height, pattern)
         regions = nbt.Compound(Main=main)
     size = vector(side)
     size['y'] = nbt.Int(height)
     metadata = nbt.Compound(
-        Name=nbt.String(f'{pattern} {side}'), Author=nbt.String('generate.py'),
+        Name=nbt.String(f'{pattern} {side}' + (' Heavy' if heavy else '')), Author=nbt.String('generate.py'),
         Description=nbt.String('Viewer benchmark'), RegionCount=nbt.Int(len(regions)),
         TimeCreated=nbt.Long(0), TimeModified=nbt.Long(0), EnclosingSize=size,
         TotalVolume=nbt.Int(side * height * side), TotalBlocks=nbt.Int(count))
@@ -647,13 +662,32 @@ def generate(side, pattern, height=None):
     return buffer.getvalue(), count
 
 
+def _write_scene(parser, output, side, pattern, height, *, heavy=False):
+    data, count = generate(side, pattern, height, heavy=heavy)
+    if len(data) > MAX_BYTES:
+        parser.error(f'{len(data)} compressed bytes exceeds {MAX_BYTES}')
+    output.write_bytes(data)
+    volume = side**2 * projection_height(side, pattern, height)
+    print(f'{output}: {count} blocks, {volume} volume, {len(data)} compressed bytes')
+
+
 def main():
     parser = argparse.ArgumentParser(description='Generate a bounded Litematica viewer benchmark.')
-    parser.add_argument('output', metavar='OUTPUT.litematic', type=Path)
-    parser.add_argument('side', metavar='SIDE', type=int)
-    parser.add_argument('pattern', choices=('solid', 'checker', 'glass', 'detail', 'prism', 'cloud', 'sparse', 'overdraw', 's1_decode', 's5_signs', 's1_city', 's2_complex', 's3_aquarium', 's4_entities', 's5_be_text'))
+    parser.add_argument('output', type=Path, help='Output .litematic file or suite directory')
+    parser.add_argument('side', metavar='SIDE', type=int, nargs='?')
+    parser.add_argument('pattern', nargs='?', choices=('solid', 'checker', 'glass', 'detail', 'prism', 'cloud', 'sparse', 'overdraw', 's1_decode', 's5_signs', 's1_city', 's2_complex', 's3_aquarium', 's4_entities', 's5_be_text'))
     parser.add_argument('--height', type=int, help='Override height for solid, checker, glass or detail')
+    parser.add_argument('--heavy-suite', action='store_true', help='Write all five S1–S5 _Heavy fixtures to output')
     args = parser.parse_args()
+    if args.heavy_suite:
+        if args.side is not None or args.pattern is not None or args.height is not None:
+            parser.error('--heavy-suite uses fixed dimensions and patterns')
+        args.output.mkdir(parents=True, exist_ok=True)
+        for name, (pattern, side, height) in HEAVY_SUITE.items():
+            _write_scene(parser, args.output / f'{name}_Heavy.litematic', side, pattern, height, heavy=True)
+        return
+    if args.side is None or args.pattern is None:
+        parser.error('provide SIDE and pattern or use --heavy-suite')
     if args.pattern == 'prism':
         if args.height is not None or args.side % 16 or not 64 <= args.side <= 384:
             parser.error('Prism requires a multiple of 16 from 64 to 384 and no --height')
@@ -674,12 +708,7 @@ def main():
             parser.error(f'SIDE must be a multiple of 16 from 16 to {maximum}')
         if args.height is not None and not 1 <= args.height <= maximum:
             parser.error(f'Height must be 1 to {maximum}')
-    data, count = generate(args.side, args.pattern, args.height)
-    if len(data) > MAX_BYTES:
-        parser.error(f'{len(data)} compressed bytes exceeds {MAX_BYTES}')
-    args.output.write_bytes(data)
-    volume = args.side**2 * projection_height(args.side, args.pattern, args.height)
-    print(f'{args.output}: {count} blocks, {volume} volume, {len(data)} compressed bytes')
+    _write_scene(parser, args.output, args.side, args.pattern, args.height)
 
 
 if __name__ == '__main__':
