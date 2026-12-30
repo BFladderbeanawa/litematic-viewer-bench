@@ -1,27 +1,29 @@
+import argparse
+import collections
 import contextlib
 import ctypes
 from ctypes import wintypes
 import json
-import math
+import hashlib
 import os
 import pathlib
 import re
 import statistics
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 import winreg as reg
 
-import numpy as np
-import psutil
+from PIL import Image, ImageStat
 import pywintypes
+import win32api
 import win32con
 import win32gui
-import win32pdh as pdh
 import win32process
 import win32ui
+
+import bench_metrics
 
 _print_window = ctypes.windll.user32.PrintWindow
 _print_window.argtypes = (wintypes.HWND, wintypes.HDC, wintypes.UINT)
@@ -44,22 +46,7 @@ SCENARIOS = [
     ("S5_BlockEntityMix", SUITE_DIR / "S5_BlockEntityMix.litematic"),
 ]
 
-# Higher-is-better weighted score (0..1000 per scenario, averaged across 5 scenarios)
-# S_load  = 1000 / (1 + load_ms / 1000.0)
-# S_frame = 1000 / (1 + frame_ms / 16.6667)
-# Score   = 0.30 * S_load + 0.70 * S_frame
-W_LOAD = 0.30
-W_FRAME = 0.70
-REF_LOAD_MS = 1000.0
-REF_FRAME_MS = 1000.0 / 60.0
-
-
-def compute_score(load_ms, frame_ms):
-    if load_ms is None or frame_ms is None or load_ms < 0 or frame_ms < 0:
-        return 0.0, 0.0, 0.0
-    s_load = 1000.0 / (1.0 + load_ms / REF_LOAD_MS)
-    s_frame = 1000.0 / (1.0 + frame_ms / REF_FRAME_MS)
-    return W_LOAD * s_load + W_FRAME * s_frame, s_load, s_frame
+HUD_DIR = ROOT / 'bench_suite' / 'captures'
 
 
 @contextlib.contextmanager
@@ -96,14 +83,12 @@ def rxhn_settings():
                     reg.SetValueEx(view, k, 0, v[1], v[0])
 
 
-def run_raxhine(file_path, frames=6, timeout_s=60, render_mode=None):
+def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
     t_open = None
     t_resident = None
     upload_total_ms = None
     mesh_ready_ms = None
     dda_first_swap_ms = None
-    dda_flag = None
-    status = "OK"
 
     with tempfile.TemporaryDirectory() as td, rxhn_settings():
         result_json = pathlib.Path(td) / "bench.json"
@@ -114,14 +99,18 @@ def run_raxhine(file_path, frames=6, timeout_s=60, render_mode=None):
             QT_LOGGING_RULES="qt.qml.*=false",
             RXHN_BENCH_FILE=result_json.as_posix(),
             RXHN_BENCH_FRAMES=str(frames),
+            RXHN_BENCH_MOTION="orbit",
             RXHN_BENCH_WIDTH="1920",
             RXHN_BENCH_HEIGHT="1080",
         )
+        env.pop('RXHN_RENDER_MODE', None)
         if render_mode:
             env["RXHN_RENDER_MODE"] = render_mode
         t0 = time.perf_counter()
         cmd = [str(RXHN_EXE), "--no-limits", str(file_path)]
-        with subprocess.Popen(cmd, env=env, cwd=RXHN_EXE.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as app:
+        with bench_metrics.measured(cmd, timeout_s, env=env, cwd=RXHN_EXE.parent,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as monitor:
+            app = monitor.app
             def read_log():
                 nonlocal t_open, t_resident, upload_total_ms, mesh_ready_ms, dda_first_swap_ms
                 for raw in app.stdout:
@@ -137,68 +126,44 @@ def run_raxhine(file_path, frames=6, timeout_s=60, render_mode=None):
                         upload_total_ms = float(m.group(1))
                         t_resident = now
                     m = re.search(r"first frame swapped\s+(\d+)\s+ms", line)
-                    if m:
-                        dda_first_swap_ms = float(m.group(1))
+                    if m and dda_first_swap_ms is None:
+                        dda_first_swap_ms = round((now - t0) * 1000, 2)
                         if t_resident is None:
                             t_resident = now
 
             th = threading.Thread(target=read_log, daemon=True)
             th.start()
-            peak_ws = 0
-            try:
-                proc = psutil.Process(app.pid)
-                while time.perf_counter() - t0 < timeout_s and app.poll() is None:
-                    try:
-                        mi = proc.memory_info()
-                        peak_ws = max(peak_ws, mi.peak_wset)
-                        if mi.private > 8 * 1024**3 or psutil.virtual_memory().available < 3 * 1024**3:
-                            status = "OOM_GUARD"
-                            app.kill()
-                            break
-                    except psutil.NoSuchProcess:
-                        break
-                    time.sleep(0.05)
-                if app.poll() is None:
-                    status = "TIMEOUT"
-                    app.kill()
-                app.wait(5)
-            finally:
-                if app.poll() is None:
-                    app.kill()
-                    app.wait()
-                th.join(1)
-
-        if status == "OK" and result_json.exists():
-            data = json.loads(result_json.read_text(encoding="utf-8"))
-            rows = data.get("frames", [])
-            dda_flag = data.get("dda", False)
-            if rows:
-                frame_ms = statistics.mean(r["interval_ms"] for r in rows)
-                gpu_ms = statistics.mean(r["last_gpu_ms"] for r in rows)
-                cpu_ms = statistics.mean(r["render_cpu_ms"] for r in rows)
-            else:
-                frame_ms = gpu_ms = cpu_ms = None
-                status = "NO_FRAMES"
-            if t_open is not None and t_resident is not None:
-                load_ms = (t_resident - t_open) * 1000.0
-            elif upload_total_ms is not None:
-                load_ms = (mesh_ready_ms or 0.0) + upload_total_ms
-            else:
-                load_ms = None
-            return {
-                "status": status,
-                "load_ms": round(load_ms, 2) if load_ms is not None else None,
-                "frame_ms": round(frame_ms, 2) if frame_ms is not None else None,
-                "fps": round(1000.0 / frame_ms, 2) if frame_ms and frame_ms > 0 else None,
-                "cpu_ms": round(cpu_ms, 2) if cpu_ms is not None else None,
-                "gpu_ms": round(gpu_ms, 2) if gpu_ms is not None else None,
-                "dda": dda_flag,
-                "peak_ws_mib": round(peak_ws / 2**20, 1),
-            }
-        return {"status": status if status != "OK" else "FAILED", "load_ms": None, "frame_ms": None, "peak_ws_mib": round(peak_ws / 2**20, 1)}
+            monitor.wait()
+        th.join()
+        result = monitor.result
+        if result['status'] != 'OK':
+            return result
+        if not result_json.exists():
+            return dict(result, status='NO_FRAMES')
+        data = json.loads(result_json.read_text(encoding='utf-8'))
+        # The first row has no previous measured swap to time against.
+        rows = data['frames'][1:]
+        intervals = [r['interval_ms'] for r in rows]
+        if not intervals or min(intervals) <= 0:
+            return dict(result, status='NO_FRAMES')
+        if t_open is not None and t_resident is not None:
+            load_ms = (t_resident - t_open) * 1000
+        elif upload_total_ms is not None and mesh_ready_ms is not None:
+            load_ms = mesh_ready_ms + upload_total_ms
+        else:
+            load_ms = None
+        frame_ms = statistics.fmean(intervals)
+        return dict(result, load_ms=round(load_ms, 2) if load_ms is not None else None,
+                    frame_ms=round(frame_ms, 3), fps=round(1000 / frame_ms, 2),
+                    cpu_ms=round(statistics.fmean(r['render_cpu_ms'] for r in rows), 3),
+                    gpu_ms=round(statistics.fmean(r['last_gpu_ms'] for r in rows), 3),
+                    dda=data['dda'], trace_sizes=sorted({f"{r['trace_width']}x{r['trace_height']}" for r in rows}),
+                    first_frame_ms=dda_first_swap_ms,
+                    first_frame_source='launch_to_dda_swap_log' if dda_first_swap_ms is not None else 'no_swap_event',
+                    intervals_ms=intervals, low_1pct_fps=bench_metrics.low_fps(intervals))
 
 
-def run_blockscope(file_path, iterations=3, timeout_s=60):
+def _blockscope_batch(file_path, iterations, timeout_s):
     cmd = [
         str(BS_EXE),
         "bench",
@@ -213,51 +178,57 @@ def run_blockscope(file_path, iterations=3, timeout_s=60):
         "--force-limits",
         "--json",
     ]
-    t0 = time.perf_counter()
-    peak_ws = 0
-    status = "OK"
-    with tempfile.TemporaryFile() as out_f, tempfile.TemporaryFile() as err_f:
-        with subprocess.Popen(cmd, cwd=BS_EXE.parent, stdout=out_f, stderr=err_f) as p:
-            proc = psutil.Process(p.pid)
-            while time.perf_counter() - t0 < timeout_s and p.poll() is None:
-                try:
-                    mi = proc.memory_info()
-                    peak_ws = max(peak_ws, mi.peak_wset)
-                    if mi.private > 8 * 1024**3 or psutil.virtual_memory().available < 3 * 1024**3:
-                        status = "OOM_GUARD"
-                        p.kill()
-                        break
-                except psutil.NoSuchProcess:
-                    break
-                time.sleep(0.05)
-            if p.poll() is None:
-                status = "TIMEOUT"
-                p.kill()
-            p.wait(5)
+    with tempfile.TemporaryFile() as out_f:
+        with bench_metrics.measured(cmd, timeout_s, cwd=BS_EXE.parent, stdout=out_f, stderr=subprocess.DEVNULL) as monitor:
+            monitor.wait()
+        result = monitor.result
+        if result['status'] != 'OK':
+            return result
         out_f.seek(0)
-        err_f.seek(0)
-        out = out_f.read()
-        err = err_f.read()
+        data = json.load(out_f)
+    if data['backend'] == 'cpu' and result['gpu_samples'] >= 2 and not result['gpu_errors'] and not result['gpu_pid_samples']:
+        result.update(peak_vram_mib=0, vram_source='cpu_no_pid_in_valid_samples')
+    frame_ms = data['renderMs']['mean']
+    report = data['renderReport']
+    result.update(load_ms=round(data['parseMs'] + data['meshMs'], 2), frame_ms=round(frame_ms, 3),
+                  fps=round(1000 / frame_ms, 2) if frame_ms > 0 else None, backend=data['backend'],
+                  iterations=data['iterations'], diagnostics=collections.Counter(d['code'] for d in report['diagnostics']),
+                  first_frame_source='offscreen_no_swap')
+    result['render_ms'] = data['renderMs']
+    return result
 
-    if status != "OK" or p.returncode != 0:
-        return {
-            "status": status if status != "OK" else f"ERR({p.returncode})",
-            "load_ms": None,
-            "frame_ms": None,
-            "peak_ws_mib": round(peak_ws / 2**20, 1),
-            "note": err.decode("utf-8", "replace").strip()[:160],
-        }
-    data = json.loads(out.decode("utf-8"))
-    load_ms = float(data["parseMs"]) + float(data["meshMs"])
-    frame_ms = float(data["renderMs"]["mean"])
-    return {
-        "status": "OK",
-        "load_ms": round(load_ms, 2),
-        "frame_ms": round(frame_ms, 2),
-        "fps": round(1000.0 / frame_ms, 2) if frame_ms > 0 else None,
-        "backend": data.get("backend"),
-        "peak_ws_mib": round(peak_ws / 2**20, 1),
-    }
+
+def run_blockscope(file_path, timeout_s=60):
+    # A single-image batch isolates the first render. Split the other 99 so
+    # even slow CPU transparency runs retain the per-process safety timeout.
+    batches = []
+    for count in (1, 33, 33, 33):
+        batch = _blockscope_batch(file_path, count, timeout_s)
+        if batch['status'] != 'OK':
+            return batch
+        if batch['iterations'] != count or (batches and batch['backend'] != batches[0]['backend']):
+            return dict(batch, status='INCONSISTENT_BATCH')
+        batches.append(batch)
+    result = batches[0].copy()
+    result['batches'] = batches
+    result['iterations'] = 100
+    for key in ('peak_pb_mib', 'peak_ws_mib', 'peak_vram_mib'):
+        values = [b[key] for b in batches]
+        result[key] = max(values) if None not in values else None
+    for key in ('cpu_time_s', 'wall_s', 'gpu_samples', 'gpu_pid_samples', 'gpu_errors'):
+        result[key] = sum(b[key] for b in batches)
+    result['vram_source'] = 'batch_max' if result['peak_vram_mib'] is not None else 'unavailable'
+    result['cpu_usage_pct'] = round(100 * result['cpu_time_s'] / result['wall_s'] / bench_metrics.LOGICAL_CPUS, 3)
+    result['load_ms'] = round(statistics.fmean(b['load_ms'] for b in batches), 2)
+    first = result.pop('render_ms')
+    result['first_offscreen_ms'] = round(batches[0]['load_ms'] + first['mean'], 2)
+    frame_ms = sum(b['render_ms']['mean'] * b['iterations'] for b in batches) / 100
+    result['frame_ms'] = round(frame_ms, 3)
+    result['fps'] = round(1000 / frame_ms, 2) if frame_ms > 0 else None
+    # Exactly 100 renders: the slowest 1% is the maximum of the batch maxima.
+    worst = max(b['render_ms']['max'] for b in batches)
+    result['offscreen_low_1pct_fps'] = round(1000 / worst, 2) if worst > 0 else None
+    return result
 
 
 def _find_window(pid):
@@ -274,7 +245,7 @@ def _find_window(pid):
     return hwnd, title
 
 
-def _grab_window_sample(hwnd):
+def _capture(hwnd):
     l, t, r, b = win32gui.GetWindowRect(hwnd)
     w, h = r - l, b - t
     if w <= 16 or h <= 16:
@@ -297,141 +268,208 @@ def _grab_window_sample(hwnd):
         if dc:
             win32gui.DeleteDC(dc)
         win32gui.ReleaseDC(hwnd, src)
-    arr = np.frombuffer(bits, dtype=np.uint8).reshape(h, w, 4)
-    return arr[h // 4 : 3 * h // 4 : 8, w // 4 : 3 * w // 4 : 8, :3].copy()
+    return Image.frombytes('RGB', (w, h), bits, 'raw', 'BGRX', 0, 1)
+
+
+class CaptureError(Exception):
+    pass
+
+
+def _capture_tuff(monitor, name, start):
+    def pause(seconds):
+        if not monitor.wait(seconds):
+            raise CaptureError('EARLY_EXIT')
+
+    hwnd = None
+    while not hwnd:
+        pause(0.015)
+        hwnd, _ = _find_window(monitor.app.pid)
+    win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
+    win32gui.SetWindowPos(hwnd, win32con.HWND_TOP, 0, 0, 1936, 1205, win32con.SWP_SHOWWINDOW)
+    if win32gui.GetForegroundWindow() != hwnd:
+        win32gui.SetForegroundWindow(hwnd)
+
+    def focus():
+        if (win32gui.GetForegroundWindow() != hwnd or win32process.GetWindowThreadProcessId(hwnd)[1] != monitor.app.pid
+                or win32gui.GetWindowRect(hwnd) != (0, 0, 1936, 1205)):
+            raise CaptureError('FOCUS_OR_LAYOUT_CHANGED')
+
+    def key(vk, down):
+        lp = 1 | (ctypes.windll.user32.MapVirtualKeyW(vk, 0) << 16)
+        win32gui.PostMessage(hwnd, win32con.WM_KEYDOWN if down else win32con.WM_KEYUP,
+                             vk, lp if down else lp | 0xC0000000)
+
+    def tap(vk):
+        focus()
+        key(vk, True)
+        key(vk, False)
+        pause(0.2)
+
+    def point(x, y):
+        focus()
+        pos = (x, y)
+        if win32gui.WindowFromPoint(pos) != hwnd:
+            raise CaptureError('OCCLUDED')
+        win32api.SetCursorPos(pos)
+        pause(0.05)
+        focus()
+        if win32api.GetCursorPos() != pos or win32gui.WindowFromPoint(pos) != hwnd:
+            raise CaptureError('POINTER_CHANGED')
+
+    def click(x, y, end=None):
+        point(x, y)
+        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0)
+        try:
+            pause(0.06)
+            if end:
+                point(end, y)
+        finally:
+            win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0)
+        pause(0.18)
+
+    # The translucent progress overlay can have high contrast at the centre.
+    # Inspect only this HWND, outside the progress strip. Require manual
+    # verification of the saved candidate before reporting a first frame.
+    candidate = HUD_DIR / f'{name}_first.png'
+    candidate.unlink(missing_ok=True)
+    while time.perf_counter() - start < 4:
+        pause(0.08)
+        focus()
+        frame = _capture(hwnd)
+        if frame is None:
+            continue
+        elapsed = round(1000 * (time.perf_counter() - start), 2)
+        patch = frame.crop((648, 365, 1288, 845))
+        if all(max(ImageStat.Stat(patch.crop((0, y, 640, y + 100))).mean) > 70 for y in (0, 380)):
+            patch.save(candidate)
+            monitor.result.update(first_candidate_ms=elapsed,
+                                  first_sha256=hashlib.sha256(candidate.read_bytes()).hexdigest())
+            break
+    pause(0.45)
+    tap(win32con.VK_F2)
+    old = win32api.GetCursorPos()
+    try:
+        click(1700, 138)
+        click(1690, 215, 1770)
+        click(1690, 285)
+        click(1690, 360)
+    finally:
+        if win32gui.GetForegroundWindow() == hwnd:
+            win32api.SetCursorPos(old)
+    tap(win32con.VK_F2)
+    tap(win32con.VK_F3)
+    pause(0.3)
+    focus()
+    key(ord('D'), True)
+    try:
+        pause(1.8)
+        focus()
+        image = _capture(hwnd)
+    finally:
+        if win32gui.IsWindow(hwnd):
+            key(ord('D'), False)
+    if image is None:
+        raise CaptureError('CAPTURE_FAILED')
+    return image.crop((10, 85, 340, 420))
 
 
 def run_tuffviewer(file_path, timeout_s=45):
-    # TuffViewer minimal mode (--open) sets the filename title before scene load finishes.
-    # Measure load_ms via PrintWindow pixel-verified first rendered scene frame,
-    # then measure orbit-drag frame latency by waiting for actual pixel updates.
-    cmd = [str(TUFF_EXE), "--open", str(file_path)]
-    t0 = time.perf_counter()
-    peak_ws = 0
-    status = "OK"
-    load_ms = None
-    frame_ms = None
-
-    with subprocess.Popen(cmd, cwd=TUFF_EXE.parent) as p:
+    HUD_DIR.mkdir(parents=True, exist_ok=True)
+    ctypes.windll.user32.SetProcessDPIAware()
+    start = time.perf_counter()
+    with bench_metrics.measured([str(TUFF_EXE), str(file_path)], timeout_s, cwd=TUFF_EXE.parent) as monitor:
         try:
-            proc = psutil.Process(p.pid)
-            hwnd = None
-            baseline = None
-            first_frame = None
-            while time.perf_counter() - t0 < timeout_s and p.poll() is None:
-                try:
-                    mi = proc.memory_info()
-                    peak_ws = max(peak_ws, mi.peak_wset)
-                    if mi.private > 8 * 1024**3 or psutil.virtual_memory().available < 3 * 1024**3:
-                        status = "OOM_GUARD"
-                        p.kill()
-                        break
-                except psutil.NoSuchProcess:
-                    break
-                h, _title = _find_window(p.pid)
-                if h:
-                    hwnd = h
-                    sample = _grab_window_sample(hwnd)
-                    if sample is not None:
-                        std = float(sample.std())
-                        if baseline is None:
-                            baseline = sample
-                            if std > 12.0:
-                                load_ms = (time.perf_counter() - t0) * 1000.0
-                                first_frame = sample
-                                break
-                        else:
-                            diff = float(np.abs(sample.astype(np.int16) - baseline.astype(np.int16)).mean())
-                            if std > 12.0 and diff > 4.0:
-                                load_ms = (time.perf_counter() - t0) * 1000.0
-                                first_frame = sample
-                                break
-                time.sleep(0.01)
+            image = _capture_tuff(monitor, file_path.stem, start)
+        except (CaptureError, pywintypes.error) as exc:
+            if monitor.status == 'OK':
+                monitor.status = str(exc) if isinstance(exc, CaptureError) else 'WINDOW_ERROR'
+    if monitor.status == 'OK':
+        path = HUD_DIR / f'{file_path.stem}.png'
+        image.save(path)
+        monitor.result.update(status='HUD_PENDING', hud_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    return monitor.result
 
-            if load_ms is None:
-                status = "TIMEOUT" if status == "OK" else status
-            elif hwnd and first_frame is not None and p.poll() is None:
-                # Orbit drag: alternate horizontal drag inside the window center and
-                # measure time until PrintWindow observes the newly presented frame.
-                l, t, r, b = win32gui.GetWindowRect(hwnd)
-                cx, cy = (r - l) // 2, (b - t) // 2
-                lparam0 = (cy << 16) | (cx & 0xFFFF)
-                win32gui.PostMessage(hwnd, win32con.WM_LBUTTONDOWN, win32con.MK_LBUTTON, lparam0)
-                prev = first_frame
-                step_times = []
-                for k in range(1, 13):
-                    nx = cx + (50 if (k % 2 == 1) else -50)
-                    lp = (cy << 16) | (nx & 0xFFFF)
-                    ts = time.perf_counter()
-                    win32gui.PostMessage(hwnd, win32con.WM_MOUSEMOVE, win32con.MK_LBUTTON, lp)
-                    while time.perf_counter() - ts < 2.0 and p.poll() is None:
-                        cur = _grab_window_sample(hwnd)
-                        if cur is not None:
-                            diff = float(np.abs(cur.astype(np.int16) - prev.astype(np.int16)).mean())
-                            if diff > 1.5:
-                                step_times.append((time.perf_counter() - ts) * 1000.0)
-                                prev = cur
-                                break
-                        time.sleep(0.002)
-                    if time.perf_counter() - t0 > timeout_s:
-                        break
-                win32gui.PostMessage(hwnd, win32con.WM_LBUTTONUP, 0, lparam0)
-                if step_times:
-                    frame_ms = statistics.mean(step_times)
-                else:
-                    status = "NO_FRAMES"
-        finally:
-            if p.poll() is None:
-                p.terminate()
-                try:
-                    p.wait(3)
-                except subprocess.TimeoutExpired:
-                    p.kill()
-                    p.wait()
 
-    return {
-        "status": status,
-        "load_ms": round(load_ms, 2) if load_ms is not None else None,
-        "frame_ms": round(frame_ms, 2) if frame_ms is not None else None,
-        "fps": round(1000.0 / frame_ms, 2) if frame_ms and frame_ms > 0 else None,
-        "peak_ws_mib": round(peak_ws / 2**20, 1),
-    }
+RUNNERS = {'raxhine': run_raxhine, 'blockscope': run_blockscope, 'tuffviewer': run_tuffviewer}
+
+
+def save(summary, path):
+    for viewer in summary['results'].values():
+        rows = viewer['scenarios']
+        for row in rows.values():
+            row['score'] = bench_metrics.compute_score(row)
+        scores = [row['score'] for row in rows.values()]
+        viewer['average_score'] = (round(statistics.fmean(scores), 2)
+                                   if len(scores) == len(SCENARIOS) and None not in scores else None)
+    tmp = path.with_suffix('.tmp')
+    tmp.write_text(json.dumps(summary, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf-8')
+    tmp.replace(path)
+
+
+def import_hud(summary, path):
+    readings = json.loads(path.read_text(encoding='utf-8'))
+    for name, row in summary['results']['tuffviewer']['scenarios'].items():
+        if row['status'] != 'HUD_PENDING':
+            continue
+        hud = readings[name]
+        digest = hashlib.sha256((HUD_DIR / f'{name}.png').read_bytes()).hexdigest()
+        if digest != row['hud_sha256'] or digest != hud['hud_sha256']:
+            raise ValueError(f'{name}: different capture')
+        stages = [hud[k] for k in ('read_ms', 'pack_ms', 'upload_ms')]
+        if (not all(isinstance(t, (int, float)) and 0 <= t < float('inf') for t in stages)
+                or not all(0 < hud[k] < float('inf') for k in ('frame_ms', 'fps', 'gpu_ms'))
+                or hud['motion_spp'] != 1 or not hud['viewport']):
+            raise ValueError(f'{name}: check F3 timings, viewport and motion')
+        if hud['first_scene_verified']:
+            first = HUD_DIR / f'{name}_first.png'
+            if not row.get('first_sha256') or hashlib.sha256(first.read_bytes()).hexdigest() != row['first_sha256']:
+                raise ValueError(f'{name}: different first frame')
+            row.update(first_frame_ms=row['first_candidate_ms'], first_frame_source='launch_to_verified_scene_capture')
+        row.update({k: hud[k] for k in HUD_FIELDS}, load_ms=sum(stages), status='OK')
+
+
+HUD_FIELDS = ('read_ms', 'pack_ms', 'upload_ms', 'frame_ms', 'fps', 'gpu_ms', 'viewport', 'motion_spp')
 
 
 def main():
-    viewers = sys.argv[1:] or ["raxhine", "blockscope", "tuffviewer"]
-    runners = {
-        "raxhine": run_raxhine,
-        "blockscope": run_blockscope,
-        "tuffviewer": run_tuffviewer,
-    }
-    summary = {"formula": {"w_load": W_LOAD, "w_frame": W_FRAME, "ref_load_ms": REF_LOAD_MS, "ref_frame_ms": round(REF_FRAME_MS, 2)}, "results": {}}
+    parser = argparse.ArgumentParser()
+    parser.add_argument('viewers', nargs='*')
+    parser.add_argument('--output', type=pathlib.Path)
+    parser.add_argument('--import-hud', type=pathlib.Path)
+    args = parser.parse_args()
+    viewers = args.viewers or list(RUNNERS)
+    if set(viewers) - RUNNERS.keys() or len(set(viewers)) != len(viewers):
+        parser.error('choose distinct viewers: ' + ', '.join(RUNNERS))
+    filename = 'bench_results' + ('' if len(viewers) == len(RUNNERS) else '_' + '_'.join(viewers))
+    path = args.output or ROOT / (filename + '.json')
+    formula = {k: dict(weight=w, reference=r) for k, (w, r) in bench_metrics.FORMULA.items()}
+    if args.import_hud:
+        summary = json.loads(path.read_text(encoding='utf-8'))
+        if summary['formula'] != formula:
+            parser.error('scoring formula changed: rerun the benchmark')
+        import_hud(summary, args.import_hud)
+        save(summary, path)
+    else:
+        summary = dict(formula=formula,
+                       logical_cpus=bench_metrics.LOGICAL_CPUS, sample_period_ms=1000 * bench_metrics.PERIOD, results={})
+        for viewer in viewers:
+            rows = {}
+            summary['results'][viewer] = {'scenarios': rows}
+            for name, source in SCENARIOS:
+                opts = {'render_mode': 'rasterized'} if viewer == 'raxhine' and name.startswith('S3_') else {}
+                row = rows[name] = RUNNERS[viewer](source, **opts)
+                save(summary, path)
+                print(viewer, name, row['status'], row['score'], row['peak_vram_mib'], flush=True)
+                if row['status'] in ('POINTER_CHANGED', 'FOCUS_OR_LAYOUT_CHANGED', 'OCCLUDED', 'WINDOW_ERROR'):
+                    break
+            if viewer == 'tuffviewer':
+                template = {name: dict(dict.fromkeys(HUD_FIELDS), hud_sha256=row['hud_sha256'], first_scene_verified=False)
+                            for name, row in rows.items() if row['status'] == 'HUD_PENDING'}
+                (HUD_DIR / 'template.json').write_text(json.dumps(template, indent=2), encoding='utf-8')
+    for key, viewer in summary['results'].items():
+        print(key, viewer['average_score'])
+    print('Saved', path)
 
-    for v in viewers:
-        fn = runners[v]
-        v_res = {}
-        scores = []
-        print(f"\n=== Running {v} ===", flush=True)
-        for name, path in SCENARIOS:
-            if v == "raxhine" and name == "S3_TranslucentDepth":
-                res = fn(path, render_mode="rasterized")
-            else:
-                res = fn(path)
-            sc, sl, sf = compute_score(res.get("load_ms"), res.get("frame_ms"))
-            res["score"] = round(sc, 2)
-            res["score_load"] = round(sl, 2)
-            res["score_frame"] = round(sf, 2)
-            v_res[name] = res
-            scores.append(sc)
-            print(f"  {name:20s} status={res['status']:10s} load={str(res.get('load_ms')):>8s}ms  frame={str(res.get('frame_ms')):>8s}ms  score={sc:6.2f}", flush=True)
-        avg_score = sum(scores) / len(SCENARIOS)
-        summary["results"][v] = {"scenarios": v_res, "average_score": round(avg_score, 2)}
-        print(f"  >>> {v} 5-bench average score: {avg_score:.2f} / 1000", flush=True)
 
-    out_file = ROOT / "bench_results.json"
-    out_file.write_text(json.dumps(summary, indent=2, ensure_ascii=False), encoding="utf-8")
-    print(f"\nSaved {out_file}", flush=True)
-
-
-if __name__ == "__main__":
+if __name__ == '__main__':
     main()
