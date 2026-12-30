@@ -288,8 +288,13 @@ def _capture_tuff(monitor, capture, start):
         hwnd, _ = _find_window(monitor.app.pid)
     win32gui.ShowWindow(hwnd, win32con.SW_RESTORE)
     win32gui.SetWindowPos(hwnd, win32con.HWND_TOP, 0, 0, 1936, 1205, win32con.SWP_SHOWWINDOW)
+    # A newly visible Win32 window can still be waiting for activation.
     if win32gui.GetForegroundWindow() != hwnd:
-        win32gui.SetForegroundWindow(hwnd)
+        ctypes.windll.user32.SetForegroundWindow(wintypes.HWND(hwnd))
+        while win32gui.GetForegroundWindow() != hwnd:
+            if time.perf_counter() - start >= 3:
+                raise CaptureError('FOCUS_OR_LAYOUT_CHANGED')
+            pause(0.025)
 
     def focus():
         if (win32gui.GetForegroundWindow() != hwnd or win32process.GetWindowThreadProcessId(hwnd)[1] != monitor.app.pid
@@ -380,6 +385,7 @@ def run_tuffviewer(file_path, capture, timeout_s=45):
         try:
             image = _capture_tuff(monitor, capture, monitor.start)
         except (CaptureError, pywintypes.error) as exc:
+            monitor.result['capture_error'] = repr(exc)
             if monitor.status == 'OK':
                 monitor.status = str(exc) if isinstance(exc, CaptureError) else 'WINDOW_ERROR'
     if monitor.status == 'OK':
