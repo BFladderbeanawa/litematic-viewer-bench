@@ -1,0 +1,7 @@
+__pycache__/
+*.py[cod]
+bench_suite/
+bench_results.json
+*-win-x64/
+tuff_f3_test.png
+tuff_hud_*.png

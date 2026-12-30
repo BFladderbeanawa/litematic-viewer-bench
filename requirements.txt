@@ -1,0 +1,6 @@
+nbtlib
+numpy
+psutil
+pywin32
+pillow
+matplotlib
