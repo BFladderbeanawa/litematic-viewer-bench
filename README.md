@@ -44,7 +44,11 @@
 pip install -r requirements.txt
 ```
 
-### 2. 生成五项全能高压投影
+### 2. 准备资源包和投影
+
+在仓库根目录运行 `python _pack.py`，生成测试所需的 `StressColors.zip`。
+
+五个投影已放在 [bench_suite/](bench_suite/)，可以直接使用。仅在需要重新生成时运行以下命令：
 
 ```bash
 mkdir -p bench_suite
