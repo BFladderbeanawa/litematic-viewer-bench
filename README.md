@@ -6,25 +6,26 @@
 
 ## 无窗口 PNG 生图基准
 
-两家均从新进程直接生成一张 1920×1080、单次采样、透明背景的 PNG，使用相同的 `fallback-4x4.zip`，保留各自默认取景。每项三轮，轮换场景和程序顺序。**只比较从启动到完整 PNG 的时间，越短越好**。五张合计为五个场景中位数之和，未全部成功或同一场景返回的后端不一致则不排总名次。
+**原版 16×16 方块材质，3840×2160 透明 PNG，每轴 2× 超采（每像素 4 个采样点）。** 两家读取同一份未经修改的 Minecraft Java 1.20.1 客户端 JAR，采用正交投影、偏航 45°、仰角 30°、16 像素边距和相同场景边界。每张图独立启动进程，轮换程序和场景顺序。计时从创建进程前开始，到首次读到 PNG 末尾 `IEND` 为止，不含验图、比较和进程退出。
 
-| 场景 | Blockscope 90a2142，关闭 Greedy Mesh (ms) | TuffViewer 9a5d43c，无窗口 (ms) | TuffViewer 仅 exportPng (ms) |
-|---|---:|---:|---:|
-| S1 | 256.50 (253.82–256.86) | 349.04 (341.19–363.65) | 69.71 |
-| S2 | 470.58 (465.18–499.87) | 380.20 (361.79–409.27) | 96.02 |
-| S3 | 1133.74 (1128.14–1175.93) | 375.37 (369.68–2274.65) | 121.94 |
-| S4 | 545.37 (540.27–551.09) | 359.63 (351.93–360.51) | 68.89 |
-| S5 | 377.38 (376.05–393.44) | 379.22 (367.80–387.17) | 78.54 |
-| **五张合计** | **2,783.57** | **1,843.46** | — |
+**30 张全部通过输出校验，但五项都没有逐像素匹配，不评等画质总名次。** 下表为三轮端到端中位数。轮廓重合率是两张中位耗时图中非透明像素的交并比（IoU），只衡量覆盖范围，不衡量颜色、光照、细节或清晰度。差异像素是任一 RGBA 通道不同的位置数。
 
-括号为三轮最小值到最大值。TuffViewer 在 S3 首轮用时 2,274.65 ms，随后两轮为 369.68 和 375.37 ms，全部保留。[30 次原始测量、命令选项和文件指纹](assets/png_results.json)。图中从左到右为 S1–S5，每项取中位耗时对应的原图缩小展示，上排 Blockscope，下排 TuffViewer。
+| 场景 | Blockscope 90a2142 (ms) | TuffViewer 9a5d43c (ms) | 轮廓重合率 | 差异像素 |
+|---|---:|---:|---:|---:|
+| S1 | 1,083.39 | 937.33 | 99.958% | 3,401,101 |
+| S2 | 2,437.37 | 975.08 | 99.942% | 3,256,180 |
+| S3 | 11,918.18 | 1,132.38 | 99.824% | 3,562,813 |
+| S4 | 1,585.80 | 953.78 | 99.734% | 3,307,421 |
+| S5 | 1,506.90 | 908.67 | 99.982% | 3,260,244 |
+
+[30 次原始测量、资源和图像指纹](assets/png_results.json)。从左至右 S1–S5，上排 Blockscope，下排 TuffViewer，取中位耗时对应的原图等比缩小。
 
 ![两款程序的原生 PNG 样张](assets/png_samples.png)
 
-- 计时从创建进程前开始，至首次读到输出文件末尾 PNG `IEND`，包含初始化、加载、渲染和编码，不含事后解码验证。资源读数不参与排名。TuffViewer 的末列是内部调用时间，不含加载和自动取景，不能与另一家的端到端耗时直接比较。
-- **Blockscope** 使用 `render --backend auto --force-limits --supersample 1 --background transparent --json`，不传 `--greedy-mesh`，15 次均报告 CPU。此调整只用于生图，下面的查看器历史时间榜保留原配置。
-- **TuffViewer** 的[上游独立 CLI](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/docs/Renderer.md)只画方块。这里用 [tuff_png](tuff_png/main.cpp) 调用查看器的 `Projection`、`fitVisible` 和 [`exportPng`](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/src/viewer_export.hpp)，不打开窗口或操作鼠标。15 次均使用 Vulkan DDA，设备为 RTX 4060。S4 每轮解析 24,576 个实体，S5 每轮解析 12,288 块告示牌。
-- 两家投影和绘制内容仍不同。Blockscope 在 S4 每轮报告 8,192 条实体纹理缺失，S5 每轮报告 12,288 条文字缺失。结果是出图耗时，不是等画质比较。当前 RaXhine 发行包未找到原生 PNG 导出入口，不以窗口截图代替，不计零分。
+- **Blockscope** 使用 `render --backend auto --force-limits --supersample 2 --background transparent --json`，不启用 Greedy Mesh。15 次均为 CPU，内部尺寸 7680×4320，未报告纹理或文字缺失。
+- **TuffViewer** 使用 [tuff_png](tuff_png/main.cpp) 调用查看器 `Projection` 和 [`exportPng`](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/src/viewer_export.hpp)，匹配 [Blockscope 正交相机](https://github.com/Linvin-1233/Blockscope/blob/90a21425f30d03f004ae84864bae3ebc38e4f7de/crates/render/src/camera.rs)。15 次均为 RTX 4060 Vulkan DDA，程序生成的替代贴图层为 0。不使用内置 4×4 包。原版动画、实体图集和字体保持原资源，不强制缩成 16×16。
+- 两家均保留实体和方块实体细节。TuffViewer 每轮解析 S4 的 24,576 个实体和 S5 的 12,288 块告示牌；Blockscope 不报告实体/文字缺失诊断。S2 历史投影含不存在的 `minecraft:copper_slab`，仅在生图副本中改为 `minecraft:cut_copper_slab`，两家共用该副本。原投影及下方查看器榜不变。
+- 每次导出状态 `OK` 表示成功成图，不代表两家输出相同。严格比较以解码后的 RGBA 为准，不比较 PNG 压缩字节。只有五项全部完成、各程序在每项内后端和设备稳定、无内容诊断且各轮图像一致时才给出五项中位数之和。资源占用不计分。RaXhine 未发现原生 PNG 入口，不用截图代替。
 
 ### 复现生图测试
 
@@ -36,10 +37,10 @@ git -C tuffviewer-src-9a5d43c fetch --depth=1 https://github.com/Melationin/Tuff
 git -C tuffviewer-src-9a5d43c switch --detach FETCH_HEAD
 cmake -S tuff_png -B build-tuff -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc
 cmake --build build-tuff --target tuff_png --parallel 5
-python png_bench.py --rounds 3
+python png_bench.py --rounds 3 --client-jar "$env:APPDATA\.minecraft\versions\1.20.1\1.20.1.jar"
 ```
 
-已有对应版本的源码时可省略前三行，配置时指定 `-DTUFF_SOURCE=源码目录`。材质包由构建步骤从上游资源目录复制到 `build-tuff/tuff/`，两家共享。运行结果写入 `bench_suite/png/run_*/`，包括原图和 `results.json`。单进程限时 180 秒，验证 PNG 结构、解码、分辨率、透明通道和非空内容。
+已有对应版本的源码时可省略前三行，配置时指定 `-DTUFF_SOURCE=源码目录`。`--client-jar` 指向本地 Minecraft Java 1.20.1 原版客户端文件，仓库不分发 JAR。启动前校验 SHA-256，文件不符或缺失时停止，不回退。运行结果写入 `bench_suite/png/run_*/`，包括原图、S2 副本和 `results.json`。单进程限时 180 秒，验证 PNG 结构、解码、分辨率、透明通道和非空内容。
 
 ## 独立的查看器时间榜
 
