@@ -5,6 +5,7 @@ import ctypes
 from ctypes import wintypes
 import json
 import hashlib
+import math
 import os
 import pathlib
 import re
@@ -35,7 +36,7 @@ SUITE_DIR = ROOT / "bench_suite"
 PACK_ZIP = ROOT / "StressColors.zip"
 
 RXHN_EXE = ROOT / "rxhn-win-x64" / "rxhn.exe"
-BS_EXE = ROOT / "blockscope-win-x64" / "blockscope-v0.6.1-x86_64-pc-windows-msvc" / "blockscope.exe"
+BS_EXE = ROOT / "blockscope-win-x64" / "blockscope-90a2142-windows-x64" / "blockscope.exe"
 TUFF_EXE = ROOT / "tuffviewer-win-x64" / "TuffViewer" / "tuff_viewer.exe"
 
 SCENARIOS = [
@@ -106,7 +107,6 @@ def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
         env.pop('RXHN_RENDER_MODE', None)
         if render_mode:
             env["RXHN_RENDER_MODE"] = render_mode
-        t0 = time.perf_counter()
         cmd = [str(RXHN_EXE), "--no-limits", str(file_path)]
         with bench_metrics.measured(cmd, timeout_s, env=env, cwd=RXHN_EXE.parent,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as monitor:
@@ -127,7 +127,7 @@ def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
                         t_resident = now
                     m = re.search(r"first frame swapped\s+(\d+)\s+ms", line)
                     if m and dda_first_swap_ms is None:
-                        dda_first_swap_ms = round((now - t0) * 1000, 2)
+                        dda_first_swap_ms = round((now - monitor.start) * 1000, 2)
                         if t_resident is None:
                             t_resident = now
 
@@ -277,7 +277,7 @@ class CaptureError(Exception):
     pass
 
 
-def _capture_tuff(monitor, name, start):
+def _capture_tuff(monitor, capture, start):
     def pause(seconds):
         if not monitor.wait(seconds):
             raise CaptureError('EARLY_EXIT')
@@ -332,8 +332,7 @@ def _capture_tuff(monitor, name, start):
     # The translucent progress overlay can have high contrast at the centre.
     # Inspect only this HWND, outside the progress strip. Require manual
     # verification of the saved candidate before reporting a first frame.
-    candidate = HUD_DIR / f'{name}_first.png'
-    candidate.unlink(missing_ok=True)
+    candidate = capture.with_name(capture.stem + '_first.png')
     while time.perf_counter() - start < 4:
         pause(0.08)
         focus()
@@ -375,33 +374,68 @@ def _capture_tuff(monitor, name, start):
     return image.crop((10, 85, 340, 420))
 
 
-def run_tuffviewer(file_path, timeout_s=45):
-    HUD_DIR.mkdir(parents=True, exist_ok=True)
+def run_tuffviewer(file_path, capture, timeout_s=45):
     ctypes.windll.user32.SetProcessDPIAware()
-    start = time.perf_counter()
     with bench_metrics.measured([str(TUFF_EXE), str(file_path)], timeout_s, cwd=TUFF_EXE.parent) as monitor:
         try:
-            image = _capture_tuff(monitor, file_path.stem, start)
+            image = _capture_tuff(monitor, capture, monitor.start)
         except (CaptureError, pywintypes.error) as exc:
             if monitor.status == 'OK':
                 monitor.status = str(exc) if isinstance(exc, CaptureError) else 'WINDOW_ERROR'
     if monitor.status == 'OK':
-        path = HUD_DIR / f'{file_path.stem}.png'
-        image.save(path)
-        monitor.result.update(status='HUD_PENDING', hud_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        image.save(capture)
+        monitor.result.update(status='HUD_PENDING', capture=capture.stem,
+                              hud_sha256=hashlib.sha256(capture.read_bytes()).hexdigest())
     return monitor.result
 
 
 RUNNERS = {'raxhine': run_raxhine, 'blockscope': run_blockscope, 'tuffviewer': run_tuffviewer}
 
 
+RUN_METRICS = ('load_ms', 'frame_ms', 'fps', 'peak_pb_mib', 'peak_ws_mib', 'peak_vram_mib',
+               'cpu_usage_pct', 'first_frame_ms', 'first_offscreen_ms', 'low_1pct_fps',
+               'offscreen_low_1pct_fps', 'gpu_ms', 'cpu_ms', 'score')
+
+
+def summarize_runs(runs, expected):
+    for run in runs:
+        run['render_device'] = bench_metrics.render_device(run.get('backend'))
+        run['score'] = bench_metrics.compute_score(run)
+    measured = [run for run in runs if run['status'] == 'OK']
+    summary = dict(runs=runs, run_count=len(runs), successful_runs=len(measured),
+                   status='INCOMPLETE_RUNS', score=None, variability={})
+    if len(runs) != expected or any(run['score'] is None for run in runs):
+        return summary
+    if measured:
+        first = measured[0]
+        for key in ('backend', 'render_device', 'dda', 'trace_sizes', 'viewport', 'motion_spp'):
+            if any(run.get(key) != first.get(key) for run in measured):
+                summary['status'] = 'INCONSISTENT_MODE'
+                return summary
+            if key in first:
+                summary[key] = first[key]
+    summary['status'] = 'OK' if len(measured) == expected else 'RUN_FAILURES'
+    for key in RUN_METRICS:
+        source = runs if key == 'score' else measured
+        values = [run[key] for run in source if run.get(key) is not None and math.isfinite(run[key])]
+        if not values:
+            continue
+        median = statistics.median(values)
+        summary[key] = round(median, 2) if key == 'score' else median
+        summary['variability'][key] = {
+            'count': len(values), 'min': min(values), 'max': max(values),
+            'mad': statistics.median(abs(value - median) for value in values),
+            'range_pct_of_median': round(100 * (max(values) - min(values)) / median, 2) if median else None,
+        }
+    return summary
+
+
 def save(summary, path):
     for viewer in summary['results'].values():
-        rows = viewer['scenarios']
-        for row in rows.values():
-            row['render_device'] = bench_metrics.render_device(row.get('backend'))
-            row['score'] = bench_metrics.compute_score(row)
-        scores = [row['score'] for row in rows.values()]
+        scenarios = viewer['scenarios']
+        for name, row in scenarios.items():
+            scenarios[name] = summarize_runs(row['runs'], summary['rounds'])
+        scores = [row['score'] for row in scenarios.values()]
         viewer['average_score'] = (round(statistics.fmean(scores), 2)
                                    if len(scores) == len(SCENARIOS) and None not in scores else None)
     tmp = path.with_suffix('.tmp')
@@ -409,13 +443,19 @@ def save(summary, path):
     tmp.replace(path)
 
 
+def _pending_captures(summary):
+    for scene in summary['results']['tuffviewer']['scenarios'].values():
+        for run in scene['runs']:
+            if run['status'] == 'HUD_PENDING':
+                yield run['capture'], run
+
+
 def import_hud(summary, path):
     readings = json.loads(path.read_text(encoding='utf-8'))
-    for name, row in summary['results']['tuffviewer']['scenarios'].items():
-        if row['status'] != 'HUD_PENDING':
-            continue
+    folder = HUD_DIR / summary['capture_dir']
+    for name, row in _pending_captures(summary):
         hud = readings[name]
-        digest = hashlib.sha256((HUD_DIR / f'{name}.png').read_bytes()).hexdigest()
+        digest = hashlib.sha256((folder / f'{name}.png').read_bytes()).hexdigest()
         if digest != row['hud_sha256'] or digest != hud['hud_sha256']:
             raise ValueError(f'{name}: different capture')
         stages = [hud[k] for k in ('read_ms', 'pack_ms', 'upload_ms')]
@@ -424,7 +464,7 @@ def import_hud(summary, path):
                 or hud['motion_spp'] != 1 or not hud['viewport']):
             raise ValueError(f'{name}: check F3 timings, viewport and motion')
         if hud['first_scene_verified']:
-            first = HUD_DIR / f'{name}_first.png'
+            first = folder / f'{name}_first.png'
             if not row.get('first_sha256') or hashlib.sha256(first.read_bytes()).hexdigest() != row['first_sha256']:
                 raise ValueError(f'{name}: different first frame')
             row.update(first_frame_ms=row['first_candidate_ms'], first_frame_source='launch_to_verified_scene_capture')
@@ -435,12 +475,24 @@ def import_hud(summary, path):
 HUD_FIELDS = ('read_ms', 'pack_ms', 'upload_ms', 'frame_ms', 'fps', 'gpu_ms', 'viewport', 'motion_spp')
 
 
+def schedule(viewers, rounds):
+    for index in range(rounds):
+        start = index % len(viewers)
+        offset = index % len(SCENARIOS)
+        for viewer in viewers[start:] + viewers[:start]:
+            for name, source in SCENARIOS[offset:] + SCENARIOS[:offset]:
+                yield index + 1, viewer, name, source
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('viewers', nargs='*')
     parser.add_argument('--output', type=pathlib.Path)
+    parser.add_argument('--rounds', type=int, default=3, help='independent runs per viewer and scene (default: 3)')
     parser.add_argument('--import-hud', type=pathlib.Path)
     args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error('--rounds must be positive')
     viewers = args.viewers or list(RUNNERS)
     if set(viewers) - RUNNERS.keys() or len(set(viewers)) != len(viewers):
         parser.error('choose distinct viewers: ' + ', '.join(RUNNERS))
@@ -450,27 +502,40 @@ def main():
     formula['cpu_usage_pct']['only_for'] = 'cpu'
     if args.import_hud:
         summary = json.loads(path.read_text(encoding='utf-8'))
-        if summary['formula'] != formula:
-            parser.error('scoring formula changed: rerun the benchmark')
+        if summary['formula'] != formula or 'capture_dir' not in summary:
+            parser.error('expected matching multi-round results with TuffViewer captures')
         import_hud(summary, args.import_hud)
         save(summary, path)
     else:
-        summary = dict(formula=formula,
-                       logical_cpus=bench_metrics.LOGICAL_CPUS, sample_period_ms=1000 * bench_metrics.PERIOD, results={})
-        for viewer in viewers:
-            rows = {}
-            summary['results'][viewer] = {'scenarios': rows}
-            for name, source in SCENARIOS:
-                opts = {'render_mode': 'rasterized'} if viewer == 'raxhine' and name.startswith('S3_') else {}
-                row = rows[name] = RUNNERS[viewer](source, **opts)
-                save(summary, path)
-                print(viewer, name, row['status'], row['score'], row['peak_vram_mib'], flush=True)
-                if row['status'] in ('POINTER_CHANGED', 'FOCUS_OR_LAYOUT_CHANGED', 'OCCLUDED', 'WINDOW_ERROR'):
-                    break
+        summary = dict(formula=formula, rounds=args.rounds, aggregation='median_of_run_scores',
+                       logical_cpus=bench_metrics.LOGICAL_CPUS, sample_period_ms=1000 * bench_metrics.PERIOD,
+                       results={v: {'scenarios': {}} for v in viewers})
+        if 'blockscope' in viewers:
+            with BS_EXE.open('rb') as binary:
+                summary['results']['blockscope']['exe_sha256'] = hashlib.file_digest(binary, 'sha256').hexdigest()
+        if 'tuffviewer' in viewers:
+            HUD_DIR.mkdir(parents=True, exist_ok=True)
+            folder = pathlib.Path(tempfile.mkdtemp(prefix='run_', dir=HUD_DIR))
+            summary['capture_dir'] = folder.name
+            print('HUD directory:', folder, flush=True)
+        for number, viewer, name, source in schedule(viewers, args.rounds):
+            opts = {}
+            if viewer == 'raxhine' and name.startswith('S3_'):
+                opts['render_mode'] = 'rasterized'
             if viewer == 'tuffviewer':
-                template = {name: dict(dict.fromkeys(HUD_FIELDS), hud_sha256=row['hud_sha256'], first_scene_verified=False)
-                            for name, row in rows.items() if row['status'] == 'HUD_PENDING'}
-                (HUD_DIR / 'template.json').write_text(json.dumps(template, indent=2), encoding='utf-8')
+                opts['capture'] = folder / f'r{number:02}_{name}.png'
+            row = RUNNERS[viewer](source, **opts)
+            row['round'] = number
+            scenes = summary['results'][viewer]['scenarios']
+            scenes.setdefault(name, {'runs': []})['runs'].append(row)
+            save(summary, path)
+            print(f'{number}/{args.rounds}', viewer, name, row['status'], row['score'], flush=True)
+            if row['status'] in ('POINTER_CHANGED', 'FOCUS_OR_LAYOUT_CHANGED', 'OCCLUDED', 'WINDOW_ERROR'):
+                break
+        if 'tuffviewer' in viewers:
+            template = {name: dict(dict.fromkeys(HUD_FIELDS), hud_sha256=row['hud_sha256'], first_scene_verified=False)
+                        for name, row in _pending_captures(summary)}
+            (folder / 'template.json').write_text(json.dumps(template, indent=2), encoding='utf-8')
     for key, viewer in summary['results'].items():
         print(key, viewer['average_score'])
     print('Saved', path)

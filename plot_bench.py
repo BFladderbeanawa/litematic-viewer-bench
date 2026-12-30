@@ -19,7 +19,7 @@ PANELS = [('score', 'Overall score / 1000', False), ('load_ms', 'Load · ms', Tr
 
 def plot(summary, out):
     results = summary['results']
-    names = list(results['raxhine']['scenarios'])
+    names = sorted(results['raxhine']['scenarios'])
     if len(names) != 5 or any(results[v]['average_score'] is None for v, _, _ in VIEWERS):
         raise ValueError('Expected five scored scenes per viewer; check counters and HUD imports')
     fig = plt.figure(figsize=(15, 10), facecolor='#0F1117')
@@ -46,15 +46,23 @@ def plot(summary, out):
                     ax.text(pos, .03, 'N/A', transform=ax.get_xaxis_transform(), ha='center', color=color, fontsize=8)
                     continue
                 ax.bar(pos, val, width=.245, color=color, alpha=.4 if diagnostic else 1)
+                span = row.get('variability', {}).get(metric)
+                top = val
+                if span and span['max'] > span['min']:
+                    top = span['max']
+                    ax.vlines(pos, span['min'], top, color='white', linewidth=1)
+                    ax.hlines([span['min'], top], pos - .045, pos + .045, color='white', linewidth=1)
                 label = f'{val:.2f}' if score else (f'{val:.1f}' if 0 < val < 100 else f'{val:.0f}')
-                ax.annotate(label, (pos, val), xytext=(0, 4), textcoords='offset points', ha='center',
+                ax.annotate(label, (pos, top), xytext=(0, 4), textcoords='offset points', ha='center',
                             color='#E5E7EB', fontsize=10 if score else 8, rotation=0 if score else 90)
         if log:
             ax.set_yscale('log')
             ax.set_ylim(1, max(10, ax.dataLim.ymax * 6))
         else:
             ax.set_ylim(0, 1000 if score else max(1, ax.dataLim.ymax * 1.34))
-    fig.text(.05, .958, 'Litematic Viewer Pentathlon   /   Performance & resources', fontsize=18, color='white', weight='bold')
+    rounds = summary.get('rounds', 1)
+    mode = f'{rounds} rounds · median and min–max' if rounds > 1 else 'Single round'
+    fig.text(.05, .958, 'Litematic Viewer Pentathlon   /   ' + mode, fontsize=18, color='white', weight='bold')
     fig.legend(handles=[Patch(color=c, label=f"{label}   {results[v]['average_score']:.2f}") for v, label, c in VIEWERS],
                ncol=3, loc='upper left', bbox_to_anchor=(.043, .948), frameon=False, labelcolor='white', fontsize=11)
     fig.text(.05, .033, '1920 × 1080 target   |   Native intervals / F3 redraw / offscreen render use different timing boundaries.   '

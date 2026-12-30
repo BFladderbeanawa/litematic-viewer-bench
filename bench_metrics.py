@@ -61,20 +61,17 @@ def low_fps(intervals):
 
 
 class Monitor:
-    def __init__(self, app, handle, deadline, query):
-        self.app, self.handle, self.deadline = app, handle, deadline
-        self.query = query
-        self.counter = None
+    def __init__(self, app, handle, start, timeout, query, counter):
+        self.app, self.handle = app, handle
+        self.start, self.deadline = start, start + timeout
+        self.query, self.counter = query, counter
         self.prefix = f'pid_{app.pid}_'
         self.status = 'OK'
         self.gpu_samples = self.matches = self.errors = self.vram = 0
         self.next_sample = 0
         self.result = {'first_frame_ms': None, 'low_1pct_fps': None}
-        if query is not None:
-            try:
-                self.counter = pdh.AddEnglishCounter(query, r'\GPU Process Memory(*)\Dedicated Usage')
-            except pywintypes.error:
-                self.errors += 1
+        if counter is None:
+            self.errors = 1
 
     def sample(self):
         mem = win32process.GetProcessMemoryInfo(self.handle)
@@ -100,9 +97,9 @@ class Monitor:
 
     def wait(self, seconds=None):
         """Wait for exit, or service the guard while waiting for a GUI action."""
-        until = self.deadline if seconds is None else time.monotonic() + seconds
+        until = self.deadline if seconds is None else time.perf_counter() + seconds
         while self.app.poll() is None and self.status == 'OK':
-            now = time.monotonic()
+            now = time.perf_counter()
             if now >= self.deadline:
                 self.status = 'TIMEOUT'
                 break
@@ -136,18 +133,21 @@ class Monitor:
 @contextlib.contextmanager
 def measured(cmd, timeout, **kwargs):
     with contextlib.ExitStack() as stack:
-        query = None
+        # Cold PDH initialization can outlast a single offscreen render.
+        query = counter = None
         try:
             query = pdh.OpenQuery()
             stack.callback(pdh.CloseQuery, query)
+            counter = pdh.AddEnglishCounter(query, r'\GPU Process Memory(*)\Dedicated Usage')
+            pdh.CollectQueryData(query)
         except pywintypes.error:
-            pass  # VRAM remains missing; CPU and memory are still useful.
-        deadline = time.monotonic() + timeout
+            counter = None
+        start = time.perf_counter()
         app = stack.enter_context(subprocess.Popen(cmd, **kwargs))
         try:
             handle = win32api.OpenProcess(win32con.PROCESS_QUERY_INFORMATION | win32con.PROCESS_VM_READ, False, app.pid)
             stack.callback(handle.Close)
-            monitor = Monitor(app, handle, deadline, query)
+            monitor = Monitor(app, handle, start, timeout, query, counter)
             yield monitor
             if app.poll() is not None and app.returncode and monitor.status == 'OK':
                 monitor.status = f'ERR({app.returncode})'
