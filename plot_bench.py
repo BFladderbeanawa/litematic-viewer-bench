@@ -14,14 +14,14 @@ VIEWERS = [('raxhine', 'RaXhine', '#4F9DFF'), ('tuffviewer', 'TuffViewer', '#34D
 PANELS = [('score', 'Overall score / 1000', False), ('load_ms', 'Load · ms', True),
           ('frame_ms', 'Frame · ms', True), ('peak_pb_mib', 'Peak private bytes · MiB', False),
           ('peak_ws_mib', 'Peak working set · MiB', False), ('peak_vram_mib', 'Peak dedicated VRAM · MiB', False),
-          ('cpu_usage_pct', 'CPU % · scored on CPU renders only', False)]
+          ('cpu_usage_pct', 'CPU %', False)]
 
 
 def plot(summary, out):
     results = summary['results']
     names = sorted(results['raxhine']['scenarios'])
     if len(names) != 5 or any(results[v]['average_score'] is None for v, _, _ in VIEWERS):
-        raise ValueError('Expected five scored scenes per viewer; check counters and HUD imports')
+        raise ValueError('Expected five scored scenes per viewer; check timings and HUD imports')
     fig = plt.figure(figsize=(15, 10), facecolor='#0F1117')
     grid = fig.add_gridspec(3, 3, left=.05, bottom=.085, right=.985, top=.88, wspace=.19, hspace=.46)
     axes = [fig.add_subplot(grid[0, :])] + [fig.add_subplot(grid[i, j]) for i in (1, 2) for j in range(3)]
@@ -41,9 +41,11 @@ def plot(summary, out):
             for pos, name in zip(x + (i - 1) * .265, names):
                 row = results[key]['scenarios'][name]
                 val = row.get(metric)
-                diagnostic = metric == 'cpu_usage_pct' and row.get('render_device') == 'gpu'
+                diagnostic = not score and metric not in summary['formula']
+                timed_out = row.get('runs') and all(r['status'] == 'TIMEOUT' for r in row['runs'])
                 if val is None or (log and val <= 0):
-                    ax.text(pos, .03, 'N/A', transform=ax.get_xaxis_transform(), ha='center', color=color, fontsize=8)
+                    ax.text(pos, .03, 'Timeout' if timed_out else 'N/A', transform=ax.get_xaxis_transform(),
+                            ha='center', color=color, fontsize=8, rotation=90 if timed_out else 0)
                     continue
                 ax.bar(pos, val, width=.245, color=color, alpha=.4 if diagnostic else 1)
                 span = row.get('variability', {}).get(metric)
@@ -53,6 +55,8 @@ def plot(summary, out):
                     ax.vlines(pos, span['min'], top, color='white', linewidth=1)
                     ax.hlines([span['min'], top], pos - .045, pos + .045, color='white', linewidth=1)
                 label = f'{val:.2f}' if score else (f'{val:.1f}' if 0 < val < 100 else f'{val:.0f}')
+                if score and timed_out:
+                    label += ' (timeout)'
                 ax.annotate(label, (pos, top), xytext=(0, 4), textcoords='offset points', ha='center',
                             color='#E5E7EB', fontsize=10 if score else 8, rotation=0 if score else 90)
         if log:
@@ -66,7 +70,7 @@ def plot(summary, out):
     fig.legend(handles=[Patch(color=c, label=f"{label}   {results[v]['average_score']:.2f}") for v, label, c in VIEWERS],
                ncol=3, loc='upper left', bbox_to_anchor=(.043, .948), frameon=False, labelcolor='white', fontsize=11)
     fig.text(.05, .033, '1920 × 1080 target   |   Native intervals / F3 redraw / offscreen render use different timing boundaries.   '
-             'Dim CPU bars: recorded, excluded from GPU scores.', color='#B6C1D5', fontsize=10)
+             'Dim bars: recorded only, not scored.', color='#B6C1D5', fontsize=10)
     fig.savefig(out, dpi=150)
     plt.close(fig)
 

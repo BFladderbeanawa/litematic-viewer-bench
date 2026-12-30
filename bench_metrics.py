@@ -12,11 +12,9 @@ import win32con
 import win32pdh as pdh
 import win32process
 
-# (weight, half-score reference). All inputs are costs.
+# Only timings affect the ranking. Resource counters remain diagnostic.
 FORMULA = {
-    'load_ms': (0.225, 1000), 'frame_ms': (0.525, 1000 / 60),
-    'peak_pb_mib': (0.05, 1024), 'peak_ws_mib': (0.05, 1024),
-    'peak_vram_mib': (0.10, 512), 'cpu_usage_pct': (0.05, 10),
+    'load_ms': (0.30, 1000), 'frame_ms': (0.70, 1000 / 60),
 }
 LOGICAL_CPUS = psutil.cpu_count()
 PERIOD = 0.05
@@ -34,23 +32,15 @@ def render_device(backend):
 def compute_score(row):
     if row['status'] != 'OK':
         return None if row['status'] == 'HUD_PENDING' else 0.0
-    device = render_device(row.get('backend'))
-    if device is None:
+    if render_device(row.get('backend')) is None:
         return None
-    points = total_weight = 0.0
+    points = 0.0
     for key, (weight, ref) in FORMULA.items():
-        if key == 'cpu_usage_pct' and device == 'gpu':
-            continue
-        total_weight += weight
         value = row.get(key)
-        if value is None or not math.isfinite(value) or value < 0:
-            return None
-        if not value and key not in ('peak_vram_mib', 'cpu_usage_pct'):
-            return None
-        if key == 'cpu_usage_pct' and value > 100:
+        if value is None or not math.isfinite(value) or value <= 0:
             return None
         points += 1000 * weight / (1 + value / ref)
-    return round(points / total_weight, 2)
+    return round(points, 2)
 
 
 def low_fps(intervals):

@@ -505,7 +505,6 @@ def main():
     filename = 'bench_results' + ('' if len(viewers) == len(RUNNERS) else '_' + '_'.join(viewers))
     path = args.output or ROOT / (filename + '.json')
     formula = {k: dict(weight=w, reference=r) for k, (w, r) in bench_metrics.FORMULA.items()}
-    formula['cpu_usage_pct']['only_for'] = 'cpu'
     if args.import_hud:
         summary = json.loads(path.read_text(encoding='utf-8'))
         if summary['formula'] != formula or 'capture_dir' not in summary:
