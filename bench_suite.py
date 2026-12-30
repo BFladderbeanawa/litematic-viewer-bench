@@ -71,15 +71,32 @@ def rxhn_settings():
     ):
         packs, kind = reg.QueryValueEx(view, "resourcePacks")
         files, ft = reg.QueryValueEx(recent, "files")
+        saved = {}
+        for k in ("ddaMotionPercent", "ddaSamples", "ddaIdleAa"):
+            try:
+                saved[k] = reg.QueryValueEx(view, k)
+            except FileNotFoundError:
+                saved[k] = None
         try:
             reg.SetValueEx(view, "resourcePacks", 0, kind, [PACK_ZIP.as_posix()])
+            reg.SetValueEx(view, "ddaMotionPercent", 0, reg.REG_DWORD, 100)
+            reg.SetValueEx(view, "ddaSamples", 0, reg.REG_DWORD, 16)
+            reg.SetValueEx(view, "ddaIdleAa", 0, reg.REG_SZ, "true")
             yield
         finally:
             reg.SetValueEx(view, "resourcePacks", 0, kind, packs)
             reg.SetValueEx(recent, "files", 0, ft, files)
+            for k, v in saved.items():
+                if v is None:
+                    try:
+                        reg.DeleteValue(view, k)
+                    except FileNotFoundError:
+                        pass
+                else:
+                    reg.SetValueEx(view, k, 0, v[1], v[0])
 
 
-def run_raxhine(file_path, frames=6, timeout_s=60):
+def run_raxhine(file_path, frames=6, timeout_s=60, render_mode=None):
     t_open = None
     t_resident = None
     upload_total_ms = None
@@ -97,9 +114,11 @@ def run_raxhine(file_path, frames=6, timeout_s=60):
             QT_LOGGING_RULES="qt.qml.*=false",
             RXHN_BENCH_FILE=result_json.as_posix(),
             RXHN_BENCH_FRAMES=str(frames),
-            RXHN_BENCH_WIDTH="960",
-            RXHN_BENCH_HEIGHT="720",
+            RXHN_BENCH_WIDTH="1920",
+            RXHN_BENCH_HEIGHT="1080",
         )
+        if render_mode:
+            env["RXHN_RENDER_MODE"] = render_mode
         t0 = time.perf_counter()
         cmd = [str(RXHN_EXE), "--no-limits", str(file_path)]
         with subprocess.Popen(cmd, env=env, cwd=RXHN_EXE.parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as app:
@@ -184,8 +203,8 @@ def run_blockscope(file_path, iterations=3, timeout_s=60):
         str(BS_EXE),
         "bench",
         str(file_path),
-        "--width", "960",
-        "--height", "720",
+        "--width", "1920",
+        "--height", "1080",
         "--supersample", "1",
         "--iterations", str(iterations),
         "--resource-pack", str(PACK_ZIP),
@@ -394,7 +413,10 @@ def main():
         scores = []
         print(f"\n=== Running {v} ===", flush=True)
         for name, path in SCENARIOS:
-            res = fn(path)
+            if v == "raxhine" and name == "S3_TranslucentDepth":
+                res = fn(path, render_mode="rasterized")
+            else:
+                res = fn(path)
             sc, sl, sf = compute_score(res.get("load_ms"), res.get("frame_ms"))
             res["score"] = round(sc, 2)
             res["score_load"] = round(sl, 2)

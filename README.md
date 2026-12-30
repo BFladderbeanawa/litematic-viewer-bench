@@ -62,9 +62,20 @@ python bench_suite.py blockscope
 python bench_suite.py tuffviewer
 ```
 
-- **RaXhine**：使用 `--no-limits` 与内置 `RXHN_BENCH_FILE` 采集。
-- **Blockscope**：使用 `--backend auto --greedy-mesh --force-limits --json` 采集。
-- **TuffViewer**：由于 Windows `PrintWindow` 高频轮询会引入约 14ms/次的同步回读开销，推荐使用完整模式 + `F3` 调试面板零干扰读取内置 `读取/打包/上传` 与 `DDA FPS`（如下方实测截图）。
+- **RaXhine**：`1920×1080`，`ddaMotionPercent=100`，`ddaSamples=16`，`--no-limits` + 内置 `RXHN_BENCH_FILE` 采集（`S3_TranslucentDepth` 使用 `RXHN_RENDER_MODE=rasterized`）。
+- **Blockscope**：`1920×1080`，`--backend auto --greedy-mesh --supersample 1 --force-limits --json` 采集。
+- **TuffViewer**：窗口内视口 `1894×1080`（100% 移动分辨率、静止采样 16 spp），使用 `F3` 调试面板零干扰读取内置 `读取/打包/上传` 与 `重绘 ms`（如下方实测截图）。
+
+## 1920×1080 实测成绩（RTX 4060）
+
+| 场景 | RaXhine (加载 / 帧时间 / 得分) | TuffViewer (加载 / 帧时间 / 得分) | Blockscope (加载 / 帧时间 / 得分) |
+|---|---|---|---|
+| **S1_HeteroCity** | 168.40 ms / **6.95 ms** / 750.76 | **52.00 ms** / 7.66 ms / **764.75** | 276.94 ms / 142.49 ms / 308.24 |
+| **S2_ComplexModels** | 102.34 ms / **20.84 ms** / 583.20 | **75.00 ms** / 21.43 ms / **585.31** | 1793.99 ms / 474.65 ms / 131.12 |
+| **S3_TranslucentDepth** | 1046.60 ms / **48.10 ms** / 326.72 | **35.00 ms** / 57.20 ms / **447.80** | 215.40 ms / 762.04 ms / 261.81 |
+| **S4_EntityLayers** | 185.55 ms / **6.93 ms** / **747.47** | **50.00 ms** / 21.28 ms / 593.16 | 389.96 ms / 42.22 ms / 413.95 |
+| **S5_BlockEntityMix** | 224.28 ms / **6.88 ms** / **740.51** | **59.00 ms** / 16.48 ms / 635.26 | 86.55 ms / 35.82 ms / 498.38 |
+| **5 场景均分** | **629.73** | **605.26** | **322.70** |
 
 ![TuffViewer F3 HUD](assets/tuff_huds_all5.png)
 
