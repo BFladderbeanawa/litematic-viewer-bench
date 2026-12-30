@@ -157,7 +157,8 @@ def run_raxhine(file_path, frames=201, timeout_s=60, render_mode=None):
                     frame_ms=round(frame_ms, 3), fps=round(1000 / frame_ms, 2),
                     cpu_ms=round(statistics.fmean(r['render_cpu_ms'] for r in rows), 3),
                     gpu_ms=round(statistics.fmean(r['last_gpu_ms'] for r in rows), 3),
-                    dda=data['dda'], trace_sizes=sorted({f"{r['trace_width']}x{r['trace_height']}" for r in rows}),
+                    backend=data.get('backend'), dda=data['dda'],
+                    trace_sizes=sorted({f"{r['trace_width']}x{r['trace_height']}" for r in rows}),
                     first_frame_ms=dda_first_swap_ms,
                     first_frame_source='launch_to_dda_swap_log' if dda_first_swap_ms is not None else 'no_swap_event',
                     intervals_ms=intervals, low_1pct_fps=bench_metrics.low_fps(intervals))
@@ -186,12 +187,13 @@ def _blockscope_batch(file_path, iterations, timeout_s):
             return result
         out_f.seek(0)
         data = json.load(out_f)
-    if data['backend'] == 'cpu' and result['gpu_samples'] >= 2 and not result['gpu_errors'] and not result['gpu_pid_samples']:
+    report = data['renderReport']
+    backend = report.get('backendUsed') or data.get('backend')
+    if backend == 'cpu' and result['gpu_samples'] >= 2 and not result['gpu_errors'] and not result['gpu_pid_samples']:
         result.update(peak_vram_mib=0, vram_source='cpu_no_pid_in_valid_samples')
     frame_ms = data['renderMs']['mean']
-    report = data['renderReport']
     result.update(load_ms=round(data['parseMs'] + data['meshMs'], 2), frame_ms=round(frame_ms, 3),
-                  fps=round(1000 / frame_ms, 2) if frame_ms > 0 else None, backend=data['backend'],
+                  fps=round(1000 / frame_ms, 2) if frame_ms > 0 else None, backend=backend,
                   iterations=data['iterations'], diagnostics=collections.Counter(d['code'] for d in report['diagnostics']),
                   first_frame_source='offscreen_no_swap')
     result['render_ms'] = data['renderMs']
@@ -397,6 +399,7 @@ def save(summary, path):
     for viewer in summary['results'].values():
         rows = viewer['scenarios']
         for row in rows.values():
+            row['render_device'] = bench_metrics.render_device(row.get('backend'))
             row['score'] = bench_metrics.compute_score(row)
         scores = [row['score'] for row in rows.values()]
         viewer['average_score'] = (round(statistics.fmean(scores), 2)
@@ -425,7 +428,8 @@ def import_hud(summary, path):
             if not row.get('first_sha256') or hashlib.sha256(first.read_bytes()).hexdigest() != row['first_sha256']:
                 raise ValueError(f'{name}: different first frame')
             row.update(first_frame_ms=row['first_candidate_ms'], first_frame_source='launch_to_verified_scene_capture')
-        row.update({k: hud[k] for k in HUD_FIELDS}, load_ms=sum(stages), status='OK')
+        # Full-mode F3 reports Vulkan compute DDA, not the DX11 UI layer.
+        row.update({k: hud[k] for k in HUD_FIELDS}, backend='Vulkan', load_ms=sum(stages), status='OK')
 
 
 HUD_FIELDS = ('read_ms', 'pack_ms', 'upload_ms', 'frame_ms', 'fps', 'gpu_ms', 'viewport', 'motion_spp')
@@ -443,6 +447,7 @@ def main():
     filename = 'bench_results' + ('' if len(viewers) == len(RUNNERS) else '_' + '_'.join(viewers))
     path = args.output or ROOT / (filename + '.json')
     formula = {k: dict(weight=w, reference=r) for k, (w, r) in bench_metrics.FORMULA.items()}
+    formula['cpu_usage_pct']['only_for'] = 'cpu'
     if args.import_hud:
         summary = json.loads(path.read_text(encoding='utf-8'))
         if summary['formula'] != formula:

@@ -14,7 +14,7 @@ VIEWERS = [('raxhine', 'RaXhine', '#4F9DFF'), ('tuffviewer', 'TuffViewer', '#34D
 PANELS = [('score', 'Overall score / 1000', False), ('load_ms', 'Load · ms', True),
           ('frame_ms', 'Frame · ms', True), ('peak_pb_mib', 'Peak private bytes · MiB', False),
           ('peak_ws_mib', 'Peak working set · MiB', False), ('peak_vram_mib', 'Peak dedicated VRAM · MiB', False),
-          ('cpu_usage_pct', 'Process CPU · % of machine', False)]
+          ('cpu_usage_pct', 'CPU % · scored on CPU renders only', False)]
 
 
 def plot(summary, out):
@@ -38,12 +38,14 @@ def plot(summary, out):
         ax.set_xticks(x, ['S1  City', 'S2  Models', 'S3  Translucency', 'S4  Entities', 'S5  Block entities']
                       if score else ['S1', 'S2', 'S3', 'S4', 'S5'])
         for i, (key, _, color) in enumerate(VIEWERS):
-            vals = [results[key]['scenarios'][name].get(metric) for name in names]
-            for pos, val in zip(x + (i - 1) * .265, vals):
+            for pos, name in zip(x + (i - 1) * .265, names):
+                row = results[key]['scenarios'][name]
+                val = row.get(metric)
+                diagnostic = metric == 'cpu_usage_pct' and row.get('render_device') == 'gpu'
                 if val is None or (log and val <= 0):
                     ax.text(pos, .03, 'N/A', transform=ax.get_xaxis_transform(), ha='center', color=color, fontsize=8)
                     continue
-                ax.bar(pos, val, width=.245, color=color)
+                ax.bar(pos, val, width=.245, color=color, alpha=.4 if diagnostic else 1)
                 label = f'{val:.2f}' if score else (f'{val:.1f}' if 0 < val < 100 else f'{val:.0f}')
                 ax.annotate(label, (pos, val), xytext=(0, 4), textcoords='offset points', ha='center',
                             color='#E5E7EB', fontsize=10 if score else 8, rotation=0 if score else 90)
@@ -56,7 +58,7 @@ def plot(summary, out):
     fig.legend(handles=[Patch(color=c, label=f"{label}   {results[v]['average_score']:.2f}") for v, label, c in VIEWERS],
                ncol=3, loc='upper left', bbox_to_anchor=(.043, .948), frameon=False, labelcolor='white', fontsize=11)
     fig.text(.05, .033, '1920 × 1080 target   |   Native intervals / F3 redraw / offscreen render use different timing boundaries.   '
-             'VRAM: PID samples every 50 ms. CPU: lifetime average, including setup.', color='#B6C1D5', fontsize=10)
+             'Dim CPU bars: recorded, excluded from GPU scores.', color='#B6C1D5', fontsize=10)
     fig.savefig(out, dpi=150)
     plt.close(fig)
 

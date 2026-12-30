@@ -22,7 +22,8 @@
     },
     "cpu_usage_pct": {
       "weight": 0.05,
-      "reference": 10
+      "reference": 10,
+      "only_for": "cpu"
     }
   },
   "logical_cpus": 24,
@@ -47,7 +48,7 @@
           "peak_vram_mib": 149.867,
           "vram_source": "pid",
           "hud_sha256": "096e61fa9f82ac5e417e66a73e6fd1906437b5681b6743b437707cf2acbccc94",
-          "score": 779.43,
+          "score": 772.66,
           "first_frame_source": "launch_to_verified_scene_capture",
           "read_ms": 27,
           "pack_ms": 3,
@@ -57,7 +58,10 @@
           "gpu_ms": 3.48,
           "viewport": "1920x1080",
           "motion_spp": 1,
-          "load_ms": 52
+          "load_ms": 52,
+          "backend": "Vulkan",
+          "backend_source": "full_mode_f3_dda",
+          "render_device": "gpu"
         },
         "S2_ComplexModels": {
           "first_frame_ms": 606.68,
@@ -76,7 +80,7 @@
           "peak_vram_mib": 172.301,
           "vram_source": "pid",
           "hud_sha256": "43f9e8a7bea326298ec7ca5537fe009d290fe3683c9e6e9d6bca07f868fdcbad",
-          "score": 525.3,
+          "score": 504.3,
           "first_frame_source": "launch_to_verified_scene_capture",
           "read_ms": 27,
           "pack_ms": 2,
@@ -86,7 +90,10 @@
           "gpu_ms": 50.06,
           "viewport": "1920x1080",
           "motion_spp": 1,
-          "load_ms": 70
+          "load_ms": 70,
+          "backend": "Vulkan",
+          "backend_source": "full_mode_f3_dda",
+          "render_device": "gpu"
         },
         "S3_TranslucentDepth": {
           "first_frame_ms": 610.78,
@@ -105,7 +112,7 @@
           "peak_vram_mib": 176.27,
           "vram_source": "pid",
           "hud_sha256": "d925ab3639508845eac9410c4877245c9ae79b545fde38c74385c8ec1859e5d6",
-          "score": 522.12,
+          "score": 500.82,
           "first_frame_source": "launch_to_verified_scene_capture",
           "read_ms": 12,
           "pack_ms": 1,
@@ -115,7 +122,10 @@
           "gpu_ms": 56.42,
           "viewport": "1920x1080",
           "motion_spp": 1,
-          "load_ms": 35
+          "load_ms": 35,
+          "backend": "Vulkan",
+          "backend_source": "full_mode_f3_dda",
+          "render_device": "gpu"
         },
         "S4_EntityLayers": {
           "first_frame_ms": 644.0,
@@ -134,7 +144,7 @@
           "peak_vram_mib": 287.168,
           "vram_source": "pid",
           "hud_sha256": "d620ce4ceb34f9cc7d5ed7963d823f8f31fe488f5eb780331baab432ec2b2df0",
-          "score": 630.3,
+          "score": 615.43,
           "first_frame_source": "launch_to_verified_scene_capture",
           "read_ms": 22,
           "pack_ms": 0,
@@ -144,7 +154,10 @@
           "gpu_ms": 16.28,
           "viewport": "1920x1080",
           "motion_spp": 1,
-          "load_ms": 48
+          "load_ms": 48,
+          "backend": "Vulkan",
+          "backend_source": "full_mode_f3_dda",
+          "render_device": "gpu"
         },
         "S5_BlockEntityMix": {
           "first_frame_ms": 713.65,
@@ -163,7 +176,7 @@
           "peak_vram_mib": 331.062,
           "vram_source": "pid",
           "hud_sha256": "0c7a911a27ff3ae8ea5e8a898db901b5b217793eb3b7e2da47e45ee3feb0c6a3",
-          "score": 586.75,
+          "score": 570.57,
           "first_frame_source": "launch_to_verified_scene_capture",
           "read_ms": 16,
           "pack_ms": 0,
@@ -173,10 +186,13 @@
           "gpu_ms": 19.88,
           "viewport": "1920x1080",
           "motion_spp": 1,
-          "load_ms": 60
+          "load_ms": 60,
+          "backend": "Vulkan",
+          "backend_source": "full_mode_f3_dda",
+          "render_device": "gpu"
         }
       },
-      "average_score": 608.78
+      "average_score": 592.76
     },
     "raxhine": {
       "scenarios": {
@@ -406,7 +422,10 @@
             6.9639999999999995,
             6.9899
           ],
-          "score": 765.7
+          "score": 765.2,
+          "backend": "D3D12",
+          "backend_source": "same_config_6_frame_probe",
+          "render_device": "gpu"
         },
         "S2_ComplexModels": {
           "first_frame_ms": 1318.87,
@@ -634,7 +653,10 @@
             18.9071,
             17.1513
           ],
-          "score": 660.1
+          "score": 649.36,
+          "backend": "D3D12",
+          "backend_source": "same_config_6_frame_probe",
+          "render_device": "gpu"
         },
         "S3_TranslucentDepth": {
           "first_frame_ms": null,
@@ -862,7 +884,10 @@
             29.2274,
             23.206999999999997
           ],
-          "score": 449.43
+          "score": 450.57,
+          "backend": "D3D12",
+          "backend_source": "same_config_6_frame_probe",
+          "render_device": "gpu"
         },
         "S4_EntityLayers": {
           "first_frame_ms": null,
@@ -1090,7 +1115,10 @@
             6.983899999999999,
             6.9224
           ],
-          "score": 780.09
+          "score": 777.28,
+          "backend": "D3D12",
+          "backend_source": "same_config_6_frame_probe",
+          "render_device": "gpu"
         },
         "S5_BlockEntityMix": {
           "first_frame_ms": null,
@@ -1318,10 +1346,13 @@
             6.9253,
             6.9399999999999995
           ],
-          "score": 753.26
+          "score": 749.27,
+          "backend": "D3D12",
+          "backend_source": "same_config_6_frame_probe",
+          "render_device": "gpu"
         }
       },
-      "average_score": 681.72
+      "average_score": 678.34
     },
     "blockscope": {
       "scenarios": {
@@ -1462,7 +1493,8 @@
           ],
           "first_offscreen_ms": 392.56,
           "offscreen_low_1pct_fps": 6.81,
-          "score": 406.9
+          "score": 406.9,
+          "render_device": "cpu"
         },
         "S2_ComplexModels": {
           "first_frame_ms": null,
@@ -1601,7 +1633,8 @@
           ],
           "first_offscreen_ms": 2337.28,
           "offscreen_low_1pct_fps": 1.95,
-          "score": 239.84
+          "score": 239.84,
+          "render_device": "cpu"
         },
         "S3_TranslucentDepth": {
           "first_frame_ms": null,
@@ -1740,7 +1773,8 @@
           ],
           "first_offscreen_ms": 975.53,
           "offscreen_low_1pct_fps": 1.3,
-          "score": 350.13
+          "score": 350.13,
+          "render_device": "cpu"
         },
         "S4_EntityLayers": {
           "first_frame_ms": null,
@@ -1889,7 +1923,8 @@
           ],
           "first_offscreen_ms": 439.96,
           "offscreen_low_1pct_fps": 21.01,
-          "score": 511.43
+          "score": 511.43,
+          "render_device": "cpu"
         },
         "S5_BlockEntityMix": {
           "first_frame_ms": null,
@@ -2038,7 +2073,8 @@
           ],
           "first_offscreen_ms": 122.93,
           "offscreen_low_1pct_fps": 24.68,
-          "score": 584.92
+          "score": 584.92,
+          "render_device": "cpu"
         }
       },
       "average_score": 418.64

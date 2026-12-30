@@ -22,11 +22,26 @@ LOGICAL_CPUS = psutil.cpu_count()
 PERIOD = 0.05
 
 
+def render_device(backend):
+    name = (backend or '').lower()
+    if name == 'cpu':
+        return 'cpu'
+    if name in ('gpu', 'd3d11', 'd3d12', 'vulkan', 'opengl', 'metal'):
+        return 'gpu'
+    return None
+
+
 def compute_score(row):
     if row['status'] != 'OK':
         return None if row['status'] == 'HUD_PENDING' else 0.0
-    points = 0.0
+    device = render_device(row.get('backend'))
+    if device is None:
+        return None
+    points = total_weight = 0.0
     for key, (weight, ref) in FORMULA.items():
+        if key == 'cpu_usage_pct' and device == 'gpu':
+            continue
+        total_weight += weight
         value = row.get(key)
         if value is None or not math.isfinite(value) or value < 0:
             return None
@@ -35,7 +50,7 @@ def compute_score(row):
         if key == 'cpu_usage_pct' and value > 100:
             return None
         points += 1000 * weight / (1 + value / ref)
-    return round(points, 2)
+    return round(points / total_weight, 2)
 
 
 def low_fps(intervals):
