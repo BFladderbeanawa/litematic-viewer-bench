@@ -4,26 +4,42 @@
 
 设计目标：**保持千万级体素 / 万级实体与方块实体的真实高压**，同时针对不同渲染架构（Vulkan Compute DDA、Greedy/Culled Meshing、混合路径）设置均衡的五维压力，避免单一病理用例（如极疏大包围盒、病态 16× 实体重叠）导致某一家白嫖或单方面崩溃。
 
-## 原生 PNG 生图基准
+## 无窗口 PNG 生图基准
 
-每个场景独立启动程序，生成一张 1920×1080、单次采样、透明背景的 PNG。两家均指定 TuffViewer 随附的 `fallback-4x4.zip`，保留默认取景与实体。每项三轮，轮换场景和程序顺序。**只比时间，越短越好**。五张合计为五个场景中位数之和，未全部成功或同一场景返回的后端不一致则不排总名次。
+两家均从新进程直接生成一张 1920×1080、单次采样、透明背景的 PNG，使用相同的 `fallback-4x4.zip`，保留各自默认取景。每项三轮，轮换场景和程序顺序。**只比较从启动到完整 PNG 的时间，越短越好**。五张合计为五个场景中位数之和，未全部成功或同一场景返回的后端不一致则不排总名次。
 
-| 场景 | Blockscope 90a2142 启动到成图 (ms) | TuffViewer 启动到成图 (ms) | TuffViewer 确认保存到成图 (ms) |
+| 场景 | Blockscope 90a2142，关闭 Greedy Mesh (ms) | TuffViewer 9a5d43c，无窗口 (ms) | TuffViewer 仅 exportPng (ms) |
 |---|---:|---:|---:|
-| S1 | 843.44 (823.80–854.82) | 2818.69 (2810.33–2820.97) | 217.31 |
-| S2 | 6306.11 (6083.94–6427.49) | 2984.39 (2948.77–3013.97) | 248.44 |
-| S3 | 1552.83 (1551.61–1870.94) | 3119.10 (3005.82–3227.68) | 311.70 |
-| S4 | 559.34 (547.02–563.22) | 2892.76 (2858.72–2987.72) | 248.61 |
-| S5 | 399.84 (391.53–400.50) | 2954.13 (2931.08–3074.46) | 264.29 |
-| **五张合计** | **9,661.56** | **14,769.07** | — |
+| S1 | 256.50 (253.82–256.86) | 349.04 (341.19–363.65) | 69.71 |
+| S2 | 470.58 (465.18–499.87) | 380.20 (361.79–409.27) | 96.02 |
+| S3 | 1133.74 (1128.14–1175.93) | 375.37 (369.68–2274.65) | 121.94 |
+| S4 | 545.37 (540.27–551.09) | 359.63 (351.93–360.51) | 68.89 |
+| S5 | 377.38 (376.05–393.44) | 379.22 (367.80–387.17) | 78.54 |
+| **五张合计** | **2,783.57** | **1,843.46** | — |
 
-括号为最小值到最大值。[30 次原始测量和文件指纹](assets/png_results.json)。图中从左到右为 S1–S5，每项选中位耗时对应的原图缩小展示，上排 Blockscope，下排 TuffViewer。
+括号为三轮最小值到最大值。TuffViewer 在 S3 首轮用时 2,274.65 ms，随后两轮为 369.68 和 375.37 ms，全部保留。[30 次原始测量、命令选项和文件指纹](assets/png_results.json)。图中从左到右为 S1–S5，每项取中位耗时对应的原图缩小展示，上排 Blockscope，下排 TuffViewer。
 
 ![两款程序的原生 PNG 样张](assets/png_samples.png)
 
-**如何解读**：时钟从创建进程前开始，至首次读到输出文件末尾的 PNG `IEND`，不含事后解码验证。Blockscope 使用 `render --backend auto --greedy-mesh --force-limits --supersample 1 --json`，15 次均报告 CPU。TuffViewer 使用原生导出面板，耗时包括窗口启动、预览加载、自动点击和保存对话框；末列仅从确认保存算起，不与 CLI 冷启动时间直接比较。画面投影、取景和内容存在差异：Blockscope 在 S4 报告 8,192 条实体纹理缺失，S5 报告 12,288 条文字缺失。此表衡量实际出图流程，不是等画质渲染速度。当前 RaXhine 发行包未找到原生 PNG 导出入口，不以窗口截图代替，不计零分。
+- 计时从创建进程前开始，至首次读到输出文件末尾 PNG `IEND`，包含初始化、加载、渲染和编码，不含事后解码验证。资源读数不参与排名。TuffViewer 的末列是内部调用时间，不含加载和自动取景，不能与另一家的端到端耗时直接比较。
+- **Blockscope** 使用 `render --backend auto --force-limits --supersample 1 --background transparent --json`，不传 `--greedy-mesh`，15 次均报告 CPU。此调整只用于生图，下面的查看器历史时间榜保留原配置。
+- **TuffViewer** 的[上游独立 CLI](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/docs/Renderer.md)只画方块。这里用 [tuff_png](tuff_png/main.cpp) 调用查看器的 `Projection`、`fitVisible` 和 [`exportPng`](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/src/viewer_export.hpp)，不打开窗口或操作鼠标。15 次均使用 Vulkan DDA，设备为 RTX 4060。S4 每轮解析 24,576 个实体，S5 每轮解析 12,288 块告示牌。
+- 两家投影和绘制内容仍不同。Blockscope 在 S4 每轮报告 8,192 条实体纹理缺失，S5 每轮报告 12,288 条文字缺失。结果是出图耗时，不是等画质比较。当前 RaXhine 发行包未找到原生 PNG 导出入口，不以窗口截图代替，不计零分。
 
-**复现**：按下方快速开始安装依赖，放置五个投影和可执行文件。两家共用 `tuffviewer-win-x64/TuffViewer/fallback-4x4.zip`，分别通过 `--client-jar` 与 `--jar` 指定。运行 `python png_bench.py --rounds 3`，也可指定 `python png_bench.py blockscope`。TuffViewer 测试使用 2560×1440 桌面、1936×1205 窗口和当前版本的导出面板，操作时请勿移动鼠标或切换窗口。每次运行在 `bench_suite/png/` 下新建目录，保存原图、导出设置截图和 `results.json`。单进程限时 180 秒，校验 PNG 结构、解码、分辨率、透明通道和非空内容。资源读数只作诊断。
+### 复现生图测试
+
+按下方快速开始安装 Python 依赖并放置 Blockscope Windows 版。使用仓库内五个投影，生图无需 `StressColors.zip`。按[上游构建说明](https://github.com/Melationin/TuffViewer/blob/9a5d43ca03249b271d0986452ae4b30b2106754d/docs/Build.md)准备 MinGW-w64、CMake、Ninja 与 Vulkan SDK（含 `glslc`、GLM、VMA，设置 `VULKAN_SDK` 环境变量）。在仓库根目录运行：
+
+```powershell
+git init tuffviewer-src-9a5d43c
+git -C tuffviewer-src-9a5d43c fetch --depth=1 https://github.com/Melationin/TuffViewer.git 9a5d43ca03249b271d0986452ae4b30b2106754d
+git -C tuffviewer-src-9a5d43c switch --detach FETCH_HEAD
+cmake -S tuff_png -B build-tuff -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++ -DCMAKE_C_COMPILER=gcc
+cmake --build build-tuff --target tuff_png --parallel 5
+python png_bench.py --rounds 3
+```
+
+已有对应版本的源码时可省略前三行，配置时指定 `-DTUFF_SOURCE=源码目录`。材质包由构建步骤从上游资源目录复制到 `build-tuff/tuff/`，两家共享。运行结果写入 `bench_suite/png/run_*/`，包括原图和 `results.json`。单进程限时 180 秒，验证 PNG 结构、解码、分辨率、透明通道和非空内容。
 
 ## 独立的查看器时间榜
 

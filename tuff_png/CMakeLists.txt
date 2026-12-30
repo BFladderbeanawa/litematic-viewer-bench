@@ -1,0 +1,20 @@
+cmake_minimum_required(VERSION 3.24)
+project(tuff_png LANGUAGES CXX C)
+
+set(TUFF_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../tuffviewer-src-9a5d43c" CACHE PATH "TuffViewer source tree")
+set(TUFF_WITH_OIDN OFF CACHE BOOL "Disable neural path tracing denoiser")
+set(DDA_BUILD_VIEWER OFF CACHE BOOL "Build renderer library without GUI")
+add_subdirectory("${TUFF_SOURCE}" tuff EXCLUDE_FROM_ALL)
+
+add_executable(tuff_png main.cpp)
+target_compile_features(tuff_png PRIVATE cxx_std_20)
+target_include_directories(tuff_png PRIVATE "${TUFF_SOURCE}/src")
+target_compile_definitions(tuff_png PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_link_libraries(tuff_png PRIVATE dda_renderer_lib shell32)
+if(MINGW)
+  target_compile_options(tuff_png PRIVATE -finput-charset=UTF-8 -fexec-charset=UTF-8)
+  target_link_options(tuff_png PRIVATE -municode -static -static-libgcc -static-libstdc++)
+endif()
+# Use the very same shader directory produced by the upstream renderer target.
+set_target_properties(tuff_png PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/tuff")
+configure_file("${TUFF_SOURCE}/resources/fallback-4x4.zip" tuff/fallback-4x4.zip COPYONLY)

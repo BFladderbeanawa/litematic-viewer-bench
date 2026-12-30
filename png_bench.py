@@ -1,29 +1,25 @@
 """Time native, single-image PNG workflows on Windows, not viewport FPS."""
 import argparse
 import collections
-import ctypes
 import hashlib
 import json
 from pathlib import Path
 import statistics
-import subprocess
 import tempfile
 import time
 
 from PIL import Image
-import pywintypes
-import win32api
-import win32con as wc
-import win32gui as gui
-import win32process
 
 import bench_metrics
-from bench_suite import BS_EXE, TUFF_EXE, SCENARIOS, SUITE_DIR, CaptureError, _capture, _find_window, schedule
+from bench_suite import BS_EXE, ROOT, SCENARIOS, SUITE_DIR, schedule
 
 
 SIZE = (1920, 1080)
-MATERIALS = TUFF_EXE.parent / 'fallback-4x4.zip'
-PROGRAMS = {'tuffviewer': TUFF_EXE, 'blockscope': BS_EXE}
+TUFF_PNG = ROOT / 'build-tuff' / 'tuff' / 'tuff_png.exe'
+MATERIALS = TUFF_PNG.parent / 'fallback-4x4.zip'
+PROGRAMS = {'tuffviewer': TUFF_PNG, 'blockscope': BS_EXE}
+BLOCKSCOPE_OPTIONS = ['--width', str(SIZE[0]), '--height', str(SIZE[1]), '--supersample', '1',
+                      '--background', 'transparent', '--backend', 'auto', '--force-limits', '--json']
 TIMEOUT = 180
 IEND = b'\x00\x00\x00\x00IEND\xaeB`\x82'
 
@@ -57,150 +53,44 @@ def validate(path):
     return dict(file=path.name, bytes=path.stat().st_size, sha256=digest(path))
 
 
-def save_dialog(monitor, owner, output):
-    pid = monitor.app.pid
-    deadline = time.perf_counter() + 5
-    while time.perf_counter() < deadline and monitor.wait(.02):
-        dialog = gui.GetForegroundWindow()
-        if dialog and gui.GetClassName(dialog) == '#32770':
-            break
-        if dialog != owner and dialog:
-            raise CaptureError('FOCUS_CHANGED')
-    else:
-        raise CaptureError('NO_DIALOG')
-    if win32process.GetWindowThreadProcessId(dialog)[1] != pid or gui.GetWindow(dialog, wc.GW_OWNER) != owner:
-        raise CaptureError('WRONG_DIALOG')
-    edits = []
-
-    def visit(hwnd, _):
-        if gui.GetClassName(hwnd) == 'Edit' and gui.IsWindowVisible(hwnd):
-            edits.append(hwnd)
-
-    while time.perf_counter() < deadline and monitor.wait(.02):
-        gui.EnumChildWindows(dialog, visit, None)
-        if edits:
-            break
-    if len(edits) != 1 or not gui.SendMessage(edits[0], wc.WM_SETTEXT, 0, str(output)):
-        raise CaptureError('SAVE_PATH_ERROR')
-    button = gui.GetDlgItem(dialog, wc.IDOK)
-    if not button or not monitor.wait(.08) or gui.GetForegroundWindow() != dialog:
-        raise CaptureError('FOCUS_CHANGED')
-    start = time.perf_counter()
-    gui.PostMessage(button, wc.BM_CLICK, 0, 0)
-    return start
-
-
-def tuff_export(monitor, output):
-    def pause(seconds):
-        if not monitor.wait(seconds):
-            raise CaptureError('EARLY_EXIT')
-
-    pid = monitor.app.pid
-    hwnd = None
-    while not hwnd:
-        pause(.02)
-        hwnd, _ = _find_window(pid)
-    gui.ShowWindow(hwnd, wc.SW_RESTORE)
-    bounds = (0, 0, 1936, 1205)
-    gui.SetWindowPos(hwnd, wc.HWND_TOPMOST, *bounds, wc.SWP_SHOWWINDOW)
-    original = last = win32api.GetCursorPos()
-
-    def click(x, y, *, opens_dialog=False):
-        nonlocal last
-        point = x, y
-        if (gui.GetWindowRect(hwnd) != bounds or gui.WindowFromPoint(point) != hwnd
-                or win32process.GetWindowThreadProcessId(hwnd)[1] != pid):
-            raise CaptureError('LAYOUT_CHANGED')
-        if win32api.GetCursorPos() != last:
-            raise CaptureError('POINTER_CHANGED')
-        win32api.SetCursorPos(point)
-        last = point
-        pause(.05)
-        if win32api.GetCursorPos() != point or gui.WindowFromPoint(point) != hwnd:
-            raise CaptureError('POINTER_CHANGED')
-        win32api.mouse_event(wc.MOUSEEVENTF_LEFTDOWN, 0, 0)
-        try:
-            pause(.05)
-        finally:
-            win32api.mouse_event(wc.MOUSEEVENTF_LEFTUP, 0, 0)
-        pause(.08)
-        if not opens_dialog and gui.GetForegroundWindow() != hwnd:
-            raise CaptureError('FOCUS_CHANGED')
-
-    def wait_panel(point, color, timeout, failure):
-        deadline = time.perf_counter() + timeout
-        while time.perf_counter() < deadline:
-            pause(.04)
-            frame = _capture(hwnd)
-            if frame and frame.size == bounds[2:]:
-                if all(abs(a - b) <= 5 for a, b in zip(frame.getpixel(point), color)):
-                    return frame
-        raise CaptureError(failure)
-
-    try:
-        # The toolbar changes colour while the export panel is open.
-        wait_panel((1801, 52), (113, 226, 183), 15, 'EXPORT_BUTTON_NOT_READY')
-        click(1850, 56)
-        wait_panel((805, 456), (50, 59, 70), 3, 'EXPORT_PANEL_NOT_READY')
-        click(897, 586)   # 1080p
-        click(1013, 626)
-        click(860, 668)   # single sample
-        click(1013, 666)
-        click(847, 760)   # transparent
-        panel = wait_panel((820, 743), (38, 137, 107), 3, 'EXPORT_SETTINGS_ERROR')
-        settings = panel.crop((798, 447, 1138, 780))
-        click(894, 744, opens_dialog=True)
-        return save_dialog(monitor, hwnd, output), settings
-    finally:
-        if win32api.GetCursorPos() == last:
-            win32api.SetCursorPos(original)
-
-
 def generate(viewer, source, output):
     if output.exists():
         raise FileExistsError(output)
     exe = PROGRAMS[viewer]
-    cli = viewer == 'blockscope'
-    if cli:
-        cmd = [exe, 'render', source, '--output', output, '--width', str(SIZE[0]), '--height', str(SIZE[1]),
-               '--supersample', '1', '--background', 'transparent', '--client-jar', MATERIALS,
-               '--backend', 'auto', '--greedy-mesh', '--force-limits', '--json']
+    if viewer == 'blockscope':
+        cmd = [exe, 'render', source, '--output', output, '--client-jar', MATERIALS, *BLOCKSCOPE_OPTIONS]
     else:
-        cmd = [exe, source, '--jar', MATERIALS]
+        cmd = [exe, source, MATERIALS, output]
     with tempfile.TemporaryFile() as log, tempfile.TemporaryFile() as errors:
         with bench_metrics.measured(cmd, TIMEOUT, cwd=exe.parent, stdout=log, stderr=errors) as monitor:
-            try:
-                if not cli:
-                    start, settings = tuff_export(monitor, output)
-                while not complete(output):
-                    if not monitor.wait(.005):
-                        if not complete(output):
-                            raise CaptureError('NO_COMPLETE_PNG')
-                        break
-                end = time.perf_counter()
-                if cli:
-                    monitor.wait()
-            except (CaptureError, pywintypes.error) as exc:
-                if monitor.status == 'OK':
-                    monitor.status = str(exc) if isinstance(exc, CaptureError) else 'WINDOW_ERROR'
-                monitor.result['error'] = str(exc)
+            while not complete(output) and monitor.wait(.005):
+                pass
+            end = time.perf_counter()
+            monitor.wait()
         row = monitor.result
-        if row['status'] != 'OK':
+        if row['status'] != 'OK' or not complete(output):
+            if row['status'] == 'OK':
+                row['status'] = 'NO_COMPLETE_PNG'
             errors.seek(0)
             row['stderr'] = errors.read().decode('utf-8', 'replace')[-500:]
             return row
         try:
             row.update(validate(output))
-            if cli:
-                log.seek(0)
+            log.seek(0)
+            if viewer == 'blockscope':
                 report = json.load(log)
                 row['backend'] = report['backendUsed']
                 row['diagnostics'] = collections.Counter(d['code'] for d in report['renderReport']['diagnostics'])
             else:
-                settings.save(output.with_suffix('.settings.png'))
-                row['settings'] = output.with_suffix('.settings.png').name
-                row['save_to_png_ms'] = round((end - start) * 1000, 2)
-        except (ValueError, OSError, SyntaxError) as exc:
+                lines = log.read().decode('utf-8', 'replace').splitlines()
+                result_line = next((line for line in reversed(lines) if line.startswith('Vulkan\t')),
+                                   None)
+                if result_line is None:
+                    raise ValueError('missing tuff_png result line')
+                backend, device, entities, signs, export_ms = result_line.split('\t')
+                row.update(backend=backend, device=device, entities=int(entities), signs=int(signs),
+                           export_ms=float(export_ms))
+        except (ValueError, OSError, SyntaxError, KeyError) as exc:
             return dict(row, status='INVALID_OUTPUT', error=str(exc))
     row['launch_to_png_ms'] = round((end - monitor.start) * 1000, 2)
     return row
@@ -230,13 +120,16 @@ def main():
     viewers = args.viewers or list(PROGRAMS)
     if args.rounds < 1 or len(set(viewers)) != len(viewers) or set(viewers) - PROGRAMS.keys():
         parser.error('use positive rounds and distinct native exporters: tuffviewer, blockscope')
-    ctypes.windll.user32.SetProcessDPIAware()
     args.captures.mkdir(parents=True, exist_ok=True)
     folder = Path(tempfile.mkdtemp(prefix='run_', dir=args.captures.resolve()))
     print('PNG directory:', folder, flush=True)
-    report = dict(standard='native_png_launch_to_iend', size=SIZE, samples=1, background='transparent',
+    report = dict(standard='headless_png_launch_to_iend', size=SIZE, samples=1, background='transparent',
                   rounds=args.rounds, timeout_s=TIMEOUT, materials_sha256=digest(MATERIALS),
                   results={v: dict(exe_sha256=digest(PROGRAMS[v]), scenarios={}) for v in viewers})
+    if 'blockscope' in viewers:
+        report['results']['blockscope']['render_options'] = BLOCKSCOPE_OPTIONS
+    if 'tuffviewer' in viewers:
+        report['results']['tuffviewer']['entry'] = 'viewer::exportPng'
     for number, viewer, name, source in schedule(viewers, args.rounds):
         row = generate(viewer, source, folder / f'{viewer}_r{number:02}_{name}.png')
         row['round'] = number
@@ -246,9 +139,8 @@ def main():
         tmp = folder / 'results.tmp'
         tmp.write_text(json.dumps(report, indent=2, allow_nan=False), encoding='utf-8')
         tmp.replace(folder / 'results.json')
-        print(number, viewer, name, row['status'], row.get('launch_to_png_ms'), row.get('error', ''), flush=True)
-        if viewer == 'tuffviewer' and row['status'] != 'OK':
-            raise SystemExit('Stopped at failed GUI export; check foreground and layout')
+        print(number, viewer, name, row['status'], row.get('launch_to_png_ms'),
+              row.get('error') or row.get('stderr', ''), flush=True)
     for viewer, data in report['results'].items():
         print(viewer, 'five PNGs (ms):', data['five_png_ms'])
 

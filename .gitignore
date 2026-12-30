@@ -9,5 +9,7 @@ __pycache__/
 /StressColors.zip
 bench_results.json
 *-win-x64/
+/build-tuff/
+/tuffviewer-src-9a5d43c/
 tuff_f3_test.png
 tuff_hud_*.png
